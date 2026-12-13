@@ -22,6 +22,9 @@ jobs:
       fail-fast: false
       matrix:
         application: ${{ fromJSON(inputs.applications) }}
+    concurrency:
+      group: build-apps-${{ matrix.application }}
+      cancel-in-progress: false
     permissions:
       id-token: write
       contents: read
@@ -327,6 +330,13 @@ jobs:
             --title "New container ${IMAGENAME} / ${FIRE_IMAGENAME}" \
             --label enhancement \
             --body-file issue-body.md
+      - name: Clean up older package versions in S3
+        run: |
+          python3 .github/scripts/cleanup_s3_packages.py \
+            --bucket openrecon \
+            --keep-key "${IMAGENAME}.zip" \
+            --keep-key "${FIRE_IMAGENAME}.zip" \
+            --apply
       - name: Remove build outputs from the shared runner disk
         if: always()
         env:

@@ -1,0 +1,54 @@
+name: Cleanup superseded S3 packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Delete superseded package versions from s3://openrecon (otherwise dry-run preview)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: cleanup-s3-packages
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@99214aa6889fcddfa57764031d71add364327e59 # v6.1.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-2
+      - name: Clean up superseded package versions in S3
+        env:
+          APPLY: ${{ inputs.apply }}
+        run: |
+          set -euo pipefail
+          mode=--dry-run
+          if [ "$APPLY" = "true" ]; then
+            mode=--apply
+          fi
+          python3 .github/scripts/cleanup_s3_packages.py \
+            --bucket openrecon \
+            --recipes-dir recipes \
+            --all \
+            "$mode" | tee cleanup-summary.txt
+          {
+            echo '```text'
+            cat cleanup-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

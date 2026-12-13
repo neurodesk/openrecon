@@ -113,3 +113,10 @@ jobs:
             echo "Package runtime and archived PDF verified before publication."
             echo "A separately implemented custom ICE adapter and site validation are required. Native raw ICE adapter absent; scanner compatibility is unverified."
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Clean up older package versions in S3
+        working-directory: experimental-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.application }}
+        run: |
+          python3 .github/scripts/cleanup_s3_packages.py \
+            --bucket openrecon \
+            --keep-key "$ZIPNAME" \
+            --apply
