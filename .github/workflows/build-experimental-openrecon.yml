@@ -93,18 +93,18 @@ jobs:
           set -euo pipefail
           aws s3api put-object --if-none-match '*' --generate-cli-skeleton input > /dev/null
           echo "Publication creates each versioned key once; existing keys fail without overwriting."
-          echo "ZIP and SHA256 are separate writes. A sidecar failure can leave a published ZIP; rerunning that version fails."
-          echo "Recover a missing sidecar manually from the original CI digest after verifying the published ZIP."
+          echo "The public ZIP is downloaded and verified against its SHA256 before publishing the .sha256 sidecar."
+          echo "A sidecar upload failure can leave an unverified ZIP; rerunning that version fails and cleanup will not supersede prior verified releases."
           echo "ZIP SHA256 before publication: $DIGEST"
           aws s3api put-object --bucket openrecon --key "$ZIPNAME" --body "$ZIPFILE" --if-none-match '*'
-          aws s3api put-object --bucket openrecon --key "$ZIPNAME.sha256" --body "$ZIPFILE.sha256" --if-none-match '*'
           download=$(mktemp -d)
           trap 'rm -rf "$download"' EXIT
           url="https://openrecon.s3.us-east-2.amazonaws.com/$ZIPNAME"
           curl --fail --silent --show-error "$url" -o "$download/$ZIPNAME"
+          (cd "$download" && sha256sum --check "$ZIPFILE.sha256")
+          aws s3api put-object --bucket openrecon --key "$ZIPNAME.sha256" --body "$ZIPFILE.sha256" --if-none-match '*'
           curl --fail --silent --show-error "$url.sha256" -o "$download/$ZIPNAME.sha256"
           cmp "$ZIPFILE.sha256" "$download/$ZIPNAME.sha256"
-          (cd "$download" && sha256sum --check "$ZIPNAME.sha256")
           {
             echo "Experimental raw/raw RESEARCH bundle: $url"
             echo "SHA256 sidecar: $url.sha256"
@@ -113,3 +113,40 @@ jobs:
             echo "Package runtime and archived PDF verified before publication."
             echo "A separately implemented custom ICE adapter and site validation are required. Native raw ICE adapter absent; scanner compatibility is unverified."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  cleanup-s3:
+    needs: [selection, publish]
+    if: success() && github.repository == 'neurodesk/openrecon' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: s3-openrecon-cleanup
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@99214aa6889fcddfa57764031d71add364327e59 # v6.1.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-2
+      - name: Clean up superseded package versions in S3
+        env:
+          APPLICATIONS: ${{ needs.selection.outputs.applications }}
+        run: |
+          python3 .github/scripts/cleanup_s3_packages.py \
+            --bucket openrecon \
+            --recipes-dir recipes \
+            --applications-json "$APPLICATIONS" \
+            --verify-remote-ref origin refs/heads/main \
+            --apply
