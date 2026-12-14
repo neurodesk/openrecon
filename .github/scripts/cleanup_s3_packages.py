@@ -141,7 +141,9 @@ def _read_literal_params(params_path: Path) -> Dict[str, str]:
         name, raw = match.groups()
         literal = LITERAL_VALUE_RE.fullmatch(raw)
         if literal is None:
-            continue
+            raise ValueError(
+                f"{params_path}: {name} must be a literal value without shell expansion."
+            )
         values[name] = next(v for v in literal.groups() if v is not None)
     return values
 
@@ -390,24 +392,32 @@ def plan_group_cleanup(
     kept_obj: S3Object
     reason: str
     if preferred_key and is_complete_archive(preferred_key):
-        if require_preferred_present:
-            newest_archive = max(
-                complete_archives,
-                key=lambda item: (
-                    item[1].last_modified,
-                    1 if item[1].key == preferred_key else 0,
-                    _version_sort_key(item[0].version),
-                    item[1].key,
+        kept_obj = by_key[preferred_key]
+        reason = (
+            "newly published archive"
+            if require_preferred_present
+            else "matches authoritative recipe version on main"
+        )
+        # Never delete an archive strictly newer than the kept/preferred version:
+        # this protects against both a stale checkout when a newer release just landed
+        # and a stale rerun disagreeing with the most recent upload in S3.
+        newer_other_archives = sorted(
+            obj.key
+            for _, obj in archives
+            if obj.key != kept_obj.key and obj.last_modified > kept_obj.last_modified
+        )
+        if newer_other_archives:
+            return GroupCleanupPlan(
+                identity=identity,
+                kept_keys=tuple(sorted(by_key)),
+                delete_keys=(),
+                delete_bytes=0,
+                reason=(
+                    f"skipped: newer archive(s) in S3 than {kept_obj.key} "
+                    f"({', '.join(newer_other_archives)})"
                 ),
-            )[1]
-            kept_obj = newest_archive
-            if kept_obj.key == preferred_key:
-                reason = "newly published archive"
-            else:
-                reason = f"newer archive in S3 than {preferred_key}"
-        else:
-            kept_obj = by_key[preferred_key]
-            reason = "matches authoritative recipe version on main"
+                skipped=True,
+            )
     else:
         kept_obj = max(
             complete_archives,
@@ -571,16 +581,60 @@ def format_bytes(num_bytes: int) -> str:
     return f"{num_bytes} B"
 
 
+def verify_git_head_matches_remote(
+    repo_dir: Path, remote: str, ref: str
+) -> None:
+    """Fail closed if the remote branch moved after this checkout was created."""
+    head_res = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if head_res.returncode != 0 or not head_res.stdout.strip():
+        raise RuntimeError(
+            f"Unable to read local git HEAD in {repo_dir}: {(head_res.stderr or '').strip()}"
+        )
+    local_sha = head_res.stdout.strip()
+
+    remote_res = subprocess.run(
+        ["git", "-C", str(repo_dir), "ls-remote", remote, ref],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if remote_res.returncode != 0:
+        raise RuntimeError(
+            f"Unable to verify remote ref {remote} {ref}: {(remote_res.stderr or '').strip()}"
+        )
+    lines = [line.strip() for line in remote_res.stdout.splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise RuntimeError(
+            f"Expected exactly one ref for {remote} {ref}, got {len(lines)}."
+        )
+    remote_sha = lines[0].split()[0]
+    if remote_sha != local_sha:
+        raise RuntimeError(
+            f"Checkout HEAD ({local_sha[:12]}) is stale relative to {remote} {ref} "
+            f"({remote_sha[:12]}); refusing to delete any S3 objects."
+        )
+
+
 def execute_plans(
     bucket: str,
     plans: Sequence[GroupCleanupPlan],
     apply: bool,
     ignored: Sequence[str] = (),
+    verify_remote_ref: Optional[Tuple[Path, str, str]] = None,
 ) -> int:
     total_kept = 0
     total_deleted = 0
     total_bytes = 0
     mode = "APPLY" if apply else "DRY-RUN"
+
+    if apply and verify_remote_ref is not None and any(plan.delete_keys for plan in plans):
+        repo_dir, remote, ref = verify_remote_ref
+        verify_git_head_matches_remote(repo_dir, remote, ref)
 
     print(f"=== S3 package cleanup ({mode}) on s3://{bucket} ===")
     for plan in plans:
@@ -667,6 +721,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "fireBundleName overrides) instead of exiting with an error."
         ),
     )
+    parser.add_argument(
+        "--verify-remote-ref",
+        nargs=2,
+        metavar=("REMOTE", "REF"),
+        default=None,
+        help=(
+            "Before executing any deletions in --apply mode, verify that local git HEAD "
+            "still matches REMOTE REF (e.g. origin refs/heads/main)."
+        ),
+    )
     exec_group = parser.add_mutually_exclusive_group()
     exec_group.add_argument(
         "--dry-run",
@@ -689,6 +753,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     catalog: Optional[RecipeCatalog] = None
     if args.recipes_dir is not None:
         catalog = load_recipe_catalog(args.recipes_dir, build_config_path=args.build_config)
+
+    verify_remote_ref: Optional[Tuple[Path, str, str]] = None
+    if args.verify_remote_ref is not None:
+        repo_dir = args.recipes_dir.resolve().parent if args.recipes_dir is not None else Path.cwd()
+        verify_remote_ref = (repo_dir, args.verify_remote_ref[0], args.verify_remote_ref[1])
 
     if args.applications_json is not None:
         if catalog is None:
@@ -732,7 +801,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 if plan is not None:
                     plans.append(plan)
-        execute_plans(args.bucket, plans, apply=apply)
+        execute_plans(args.bucket, plans, apply=apply, verify_remote_ref=verify_remote_ref)
         return 0
 
     if args.keep_keys:
@@ -779,12 +848,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             if plan is not None:
                 plans.append(plan)
-        execute_plans(args.bucket, plans, apply=apply)
+        execute_plans(args.bucket, plans, apply=apply, verify_remote_ref=verify_remote_ref)
         return 0
 
     objects = list_s3_objects(args.bucket)
     plans, ignored = plan_bucket_cleanup(objects, recipe_catalog=catalog)
-    execute_plans(args.bucket, plans, apply=apply, ignored=ignored)
+    execute_plans(
+        args.bucket,
+        plans,
+        apply=apply,
+        ignored=ignored,
+        verify_remote_ref=verify_remote_ref,
+    )
     return 0
 
 

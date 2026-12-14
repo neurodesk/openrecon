@@ -338,12 +338,13 @@ jobs:
 
   cleanup-s3:
     needs: build
-    if: always() && github.repository == 'neurodesk/openrecon' && github.ref == 'refs/heads/main' && needs.build.result != 'cancelled' && needs.build.result != 'skipped'
+    if: success() && github.repository == 'neurodesk/openrecon' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
       group: s3-openrecon-cleanup
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       id-token: write
@@ -369,4 +370,5 @@ jobs:
             --bucket openrecon \
             --recipes-dir recipes \
             --applications-json "$APPLICATIONS" \
+            --verify-remote-ref origin refs/heads/main \
             --apply

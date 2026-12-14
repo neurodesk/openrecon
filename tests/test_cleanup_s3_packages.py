@@ -269,7 +269,7 @@ class CleanupS3PackagesTests(unittest.TestCase):
         identity = cleanup.PackageIdentity("OpenRecon", "neurodesk", "vesselboost")
         objects = [
             make_obj("OpenRecon_neurodesk_vesselboost_V2.0.64.zip", "2026-10-15T00:00:00Z"),
-            make_obj("OpenRecon_neurodesk_vesselboost_V2.0.5.zip", "2026-10-10T00:00:00Z"),
+            make_obj("OpenRecon_neurodesk_vesselboost_V2.0.5.zip", "2026-10-20T00:00:00Z"),
         ]
         plan = cleanup.plan_group_cleanup(
             identity,
@@ -280,6 +280,90 @@ class CleanupS3PackagesTests(unittest.TestCase):
         self.assertIsNotNone(plan)
         self.assertEqual(plan.kept_keys, ("OpenRecon_neurodesk_vesselboost_V2.0.5.zip",))
         self.assertEqual(plan.delete_keys, ("OpenRecon_neurodesk_vesselboost_V2.0.64.zip",))
+
+    def test_stale_checkout_cannot_delete_newer_archive_in_s3(self):
+        identity = cleanup.PackageIdentity("OpenRecon", "neurodesk", "qsmxt")
+        objects = [
+            make_obj("OpenRecon_neurodesk_qsmxt_V12.3.1.zip", "2026-12-06T10:00:00Z"),
+            make_obj("OpenRecon_neurodesk_qsmxt_V13.2.0.zip", "2026-12-13T10:00:00Z"),
+            make_obj("OpenRecon_neurodesk_qsmxt_V13.3.0.zip", "2026-12-14T10:00:00Z"),
+        ]
+        plan = cleanup.plan_group_cleanup(
+            identity,
+            objects,
+            preferred_key="OpenRecon_neurodesk_qsmxt_V13.2.0.zip",
+            require_preferred_present=False,
+            skip_if_preferred_missing=True,
+        )
+        self.assertIsNotNone(plan)
+        self.assertTrue(plan.skipped)
+        self.assertEqual(plan.delete_keys, ())
+
+    def test_keep_key_never_deletes_explicitly_protected_archive_on_timestamp_disagreement(self):
+        identity = cleanup.PackageIdentity("OpenRecon", "neurodesk", "qsmxt")
+        objects = [
+            make_obj("OpenRecon_neurodesk_qsmxt_V13.2.0.zip", "2026-12-13T10:00:00Z"),
+            # Stale 1.0.0 re-uploaded later with a newer timestamp:
+            make_obj("OpenRecon_neurodesk_qsmxt_V1.0.0.zip", "2026-12-14T10:00:00Z"),
+        ]
+        plan = cleanup.plan_group_cleanup(
+            identity,
+            objects,
+            preferred_key="OpenRecon_neurodesk_qsmxt_V13.2.0.zip",
+            require_preferred_present=True,
+        )
+        self.assertIsNotNone(plan)
+        self.assertTrue(plan.skipped)
+        self.assertEqual(plan.delete_keys, ())
+        self.assertIn("OpenRecon_neurodesk_qsmxt_V13.2.0.zip", plan.kept_keys)
+
+    def test_verify_remote_ref_blocks_deletion_when_remote_main_moved(self):
+        plan = cleanup.GroupCleanupPlan(
+            identity=cleanup.PackageIdentity("OpenRecon", "neurodesk", "qsmxt"),
+            kept_keys=("OpenRecon_neurodesk_qsmxt_V13.2.0.zip",),
+            delete_keys=("OpenRecon_neurodesk_qsmxt_V12.3.1.zip",),
+            delete_bytes=100,
+            reason="matches authoritative recipe version on main",
+        )
+        calls = []
+
+        def fake_run(cmd, capture_output=True, text=True, check=False):
+            calls.append(list(cmd))
+            if "rev-parse" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", stderr="")
+            if "ls-remote" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/heads/main\n", stderr=""
+                )
+            raise AssertionError(f"Should abort before calling AWS delete: {cmd}")
+
+        with patch.object(cleanup.subprocess, "run", side_effect=fake_run):
+            with self.assertRaises(RuntimeError) as ctx:
+                cleanup.execute_plans(
+                    "openrecon",
+                    [plan],
+                    apply=True,
+                    verify_remote_ref=(ROOT, "origin", "refs/heads/main"),
+                )
+        self.assertIn("stale", str(ctx.exception))
+        self.assertFalse(any("delete-object" in cmd for cmd in calls))
+
+    def test_dynamic_fire_bundle_name_is_rejected_instead_of_silently_ignored(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recipes = Path(tmpdir) / "recipes"
+            write_recipe_fixture(
+                recipes,
+                "dynamicfire",
+                display_name="dynamicfire",
+                package_id="dynamicfire",
+                params_lines=[
+                    "export version=1.0.0",
+                    'export fireBundleName="FIRE_neurodesk_other_V${version}"',
+                ],
+            )
+            with self.assertRaises(ValueError) as ctx:
+                cleanup.load_recipe_catalog(recipes)
+            self.assertIn("fireBundleName", str(ctx.exception))
 
     def test_stale_rerun_disagreeing_with_authoritative_main_skips_deletion(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -650,10 +734,20 @@ class CleanupS3PackagesTests(unittest.TestCase):
             with self.subTest(workflow=name):
                 self.assertIn("group: s3-openrecon-cleanup", text)
                 self.assertIn("cancel-in-progress: false", text)
+                self.assertIn("queue: max", text)
                 self.assertIn("ref: main", text)
                 self.assertIn("python3 .github/scripts/cleanup_s3_packages.py", text)
                 self.assertIn("--recipes-dir recipes", text)
+                self.assertIn("--verify-remote-ref origin refs/heads/main", text)
 
+        self.assertIn(
+            "if: success() && github.repository == 'neurodesk/openrecon' && github.ref == 'refs/heads/main'",
+            build_apps,
+        )
+        self.assertIn(
+            "if: success() && github.repository == 'neurodesk/openrecon' && github.ref == 'refs/heads/main'",
+            experimental,
+        )
         self.assertIn("group: build-apps-${{ matrix.application }}", build_apps)
         self.assertIn('--applications-json "$APPLICATIONS"', build_apps)
         self.assertIn('--applications-json "$APPLICATIONS"', experimental)

@@ -15,6 +15,7 @@ permissions:
 concurrency:
   group: s3-openrecon-cleanup
   cancel-in-progress: false
+  queue: max
 
 jobs:
   cleanup:
@@ -48,6 +49,7 @@ jobs:
             --bucket openrecon \
             --recipes-dir recipes \
             --all \
+            --verify-remote-ref origin refs/heads/main \
             "$mode" | tee cleanup-summary.txt
           {
             echo '```text'
