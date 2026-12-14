@@ -27,9 +27,14 @@ RECIPE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 PARAM_ASSIGNMENT_RE = re.compile(
     r"^\s*(?:export\s+)?(version|openrecon_version|fireBundleName)=(.*)$"
 )
-ANY_PARAM_MODIFICATION_RE = re.compile(
+ANY_PARAM_ASSIGNMENT_RE = re.compile(
     r"(?:^|[^A-Za-z0-9_])(version|openrecon_version|fireBundleName)(?:\[[^\]]*\])?\s*\+?="
-    r"|(?:^|[^A-Za-z0-9_])unset\s+(?:-[A-Za-z]+\s+)*(version|openrecon_version|fireBundleName)(?:$|[^A-Za-z0-9_])"
+)
+PARAM_MUTATION_CMD_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9_])(unset|declare|typeset|local|readonly|read|eval)(?:$|[^A-Za-z0-9_])"
+)
+PARAM_NAME_TOKEN_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9_])(version|openrecon_version|fireBundleName)(?:$|[^A-Za-z0-9_])"
 )
 LITERAL_VALUE_RE = re.compile(
     r"(?:'([A-Za-z0-9._+-]+)'|\"([A-Za-z0-9._+-]+)\"|([A-Za-z0-9._+-]+))(?:\s+#.*)?\s*"
@@ -146,12 +151,18 @@ def _read_literal_params(params_path: Path) -> Dict[str, str]:
             continue
         match = PARAM_ASSIGNMENT_RE.match(line)
         if not match:
-            any_match = ANY_PARAM_MODIFICATION_RE.search(stripped)
-            if any_match is not None:
-                var_name = any_match.group(1) or any_match.group(2)
+            any_assign = ANY_PARAM_ASSIGNMENT_RE.search(stripped)
+            if any_assign is not None:
                 raise ValueError(
-                    f"{params_path}: unsupported assignment/modification form for {var_name}; "
+                    f"{params_path}: unsupported assignment form for {any_assign.group(1)}; "
                     "use a standalone literal assignment (e.g. export name=value)."
+                )
+            mut_cmd = PARAM_MUTATION_CMD_RE.search(stripped)
+            param_tok = PARAM_NAME_TOKEN_RE.search(stripped) if mut_cmd is not None else None
+            if mut_cmd is not None and param_tok is not None:
+                raise ValueError(
+                    f"{params_path}: unsupported {mut_cmd.group(1)} modification for "
+                    f"{param_tok.group(1)}; use a standalone literal assignment."
                 )
             continue
         name, raw = match.groups()

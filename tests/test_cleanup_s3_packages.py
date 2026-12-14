@@ -455,6 +455,9 @@ class CleanupS3PackagesTests(unittest.TestCase):
             'version+=.1',
             'version[0]=2.0.0',
             'unset fireBundleName',
+            'unset "openrecon_version"',
+            'unset -- openrecon_version',
+            'unset tmp openrecon_version',
         ]
         for bad_line in bad_lines:
             with self.subTest(line=bad_line), tempfile.TemporaryDirectory() as tmpdir:
