@@ -11,11 +11,14 @@ sys.path.insert(0, str(ROOT / ".github/scripts"))
 import cleanup_s3_packages as cleanup
 
 
-def make_obj(key: str, timestamp: str, size: int = 1024) -> cleanup.S3Object:
+def make_obj(
+    key: str, timestamp: str, size: int = 1024, etag: str | None = "etag-default"
+) -> cleanup.S3Object:
     return cleanup.S3Object(
         key=key,
         size=size,
         last_modified=cleanup.parse_iso8601(timestamp),
+        etag=etag,
     )
 
 
@@ -172,10 +175,10 @@ class CleanupS3PackagesTests(unittest.TestCase):
         self.assertEqual(
             by_kind["OpenRecon"].delete_keys,
             (
-                "OpenRecon_neurodesk_qsmxt_V12.2.0.zip",
                 "OpenRecon_neurodesk_qsmxt_V12.2.0.zip.sha256",
-                "OpenRecon_neurodesk_qsmxt_V12.3.1.zip",
                 "OpenRecon_neurodesk_qsmxt_V12.3.1.zip.sha256",
+                "OpenRecon_neurodesk_qsmxt_V12.2.0.zip",
+                "OpenRecon_neurodesk_qsmxt_V12.3.1.zip",
             ),
         )
         self.assertEqual(by_kind["OpenRecon"].delete_bytes, 570)
@@ -247,11 +250,39 @@ class CleanupS3PackagesTests(unittest.TestCase):
         self.assertEqual(
             plan_complete.delete_keys,
             (
-                "OpenRecon_neurodesk_kspacefilter_V0.1.0.zip",
                 "OpenRecon_neurodesk_kspacefilter_V0.1.0.zip.sha256",
+                "OpenRecon_neurodesk_kspacefilter_V0.1.0.zip",
                 "OpenRecon_neurodesk_kspacefilter_V0.2.0.zip",
             ),
         )
+
+    def test_stale_experimental_sidecar_older_than_zip_is_rejected(self):
+        identity = cleanup.PackageIdentity("OpenRecon", "neurodesk", "kspacefilter")
+        objects = [
+            make_obj("OpenRecon_neurodesk_kspacefilter_V0.1.0.zip", "2026-12-01T00:00:00Z", 500),
+            make_obj(
+                "OpenRecon_neurodesk_kspacefilter_V0.1.0.zip.sha256",
+                "2026-12-01T00:00:01Z",
+                80,
+            ),
+            # Stale orphaned sidecar predating a newly uploaded V0.2.0 ZIP:
+            make_obj(
+                "OpenRecon_neurodesk_kspacefilter_V0.2.0.zip.sha256",
+                "2026-12-10T00:00:00Z",
+                80,
+            ),
+            make_obj("OpenRecon_neurodesk_kspacefilter_V0.2.0.zip", "2026-12-13T00:00:00Z", 520),
+        ]
+        plan = cleanup.plan_group_cleanup(
+            identity,
+            objects,
+            preferred_key="OpenRecon_neurodesk_kspacefilter_V0.2.0.zip",
+            require_sidecar=True,
+            skip_if_preferred_missing=True,
+        )
+        self.assertIsNotNone(plan)
+        self.assertTrue(plan.skipped)
+        self.assertEqual(plan.delete_keys, ())
 
     def test_sibling_package_names_do_not_collide(self):
         objects = [
@@ -411,11 +442,19 @@ class CleanupS3PackagesTests(unittest.TestCase):
             ],
         )
 
-    def test_dynamic_and_nonstandard_fire_bundle_name_assignments_are_rejected(self):
+    def test_missing_etag_refuses_unconditional_delete(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            cleanup.delete_s3_object("openrecon", "OpenRecon_neurodesk_qsmxt_V12.2.0.zip", etag=None)
+        self.assertIn("missing ETag", str(ctx.exception))
+
+    def test_dynamic_and_nonstandard_param_assignments_are_rejected(self):
         bad_lines = [
             'export fireBundleName="FIRE_neurodesk_other_V${version}"',
             'declare -x fireBundleName="FIRE_neurodesk_other_V1.0.0"',
             'export toolName=foo fireBundleName=FIRE_neurodesk_other_V1.0.0',
+            'version+=.1',
+            'version[0]=2.0.0',
+            'unset fireBundleName',
         ]
         for bad_line in bad_lines:
             with self.subTest(line=bad_line), tempfile.TemporaryDirectory() as tmpdir:
@@ -427,9 +466,8 @@ class CleanupS3PackagesTests(unittest.TestCase):
                     package_id="dynamicfire",
                     params_lines=["export version=1.0.0", bad_line],
                 )
-                with self.assertRaises(ValueError) as ctx:
+                with self.assertRaises(ValueError):
                     cleanup.load_recipe_catalog(recipes)
-                self.assertIn("fireBundleName", str(ctx.exception))
 
     def test_stale_rerun_disagreeing_with_authoritative_main_skips_deletion(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -643,11 +681,13 @@ class CleanupS3PackagesTests(unittest.TestCase):
                                 "Key": "OpenRecon_neurodesk_customfire_V1.0.0.zip",
                                 "Size": 100,
                                 "LastModified": "2026-11-01T00:00:00Z",
+                                "ETag": '"etag-cf-100"',
                             },
                             {
                                 "Key": "OpenRecon_neurodesk_customfire_V1.1.0.zip",
                                 "Size": 120,
                                 "LastModified": "2026-12-01T00:00:00Z",
+                                "ETag": '"etag-cf-110"',
                             },
                         ],
                         "IsTruncated": False,
@@ -787,6 +827,7 @@ class CleanupS3PackagesTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 cleanup.list_s3_objects("openrecon", prefix="OpenRecon_neurodesk_qsmxt_V")
         self.assertIn("s3:ListBucket", str(ctx.exception))
+        self.assertIn("s3:GetObject", str(ctx.exception))
         self.assertIn("s3:DeleteObject", str(ctx.exception))
 
     def test_all_cleanup_workflows_share_concurrency_and_use_authoritative_main(self):

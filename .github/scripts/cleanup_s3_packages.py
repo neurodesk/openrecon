@@ -27,8 +27,9 @@ RECIPE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 PARAM_ASSIGNMENT_RE = re.compile(
     r"^\s*(?:export\s+)?(version|openrecon_version|fireBundleName)=(.*)$"
 )
-ANY_PARAM_ASSIGNMENT_RE = re.compile(
-    r"(?:^|[^A-Za-z0-9_])(version|openrecon_version|fireBundleName)="
+ANY_PARAM_MODIFICATION_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9_])(version|openrecon_version|fireBundleName)(?:\[[^\]]*\])?\s*\+?="
+    r"|(?:^|[^A-Za-z0-9_])unset\s+(?:-[A-Za-z]+\s+)*(version|openrecon_version|fireBundleName)(?:$|[^A-Za-z0-9_])"
 )
 LITERAL_VALUE_RE = re.compile(
     r"(?:'([A-Za-z0-9._+-]+)'|\"([A-Za-z0-9._+-]+)\"|([A-Za-z0-9._+-]+))(?:\s+#.*)?\s*"
@@ -145,10 +146,11 @@ def _read_literal_params(params_path: Path) -> Dict[str, str]:
             continue
         match = PARAM_ASSIGNMENT_RE.match(line)
         if not match:
-            any_match = ANY_PARAM_ASSIGNMENT_RE.search(stripped)
+            any_match = ANY_PARAM_MODIFICATION_RE.search(stripped)
             if any_match is not None:
+                var_name = any_match.group(1) or any_match.group(2)
                 raise ValueError(
-                    f"{params_path}: unsupported assignment form for {any_match.group(1)}; "
+                    f"{params_path}: unsupported assignment/modification form for {var_name}; "
                     "use a standalone literal assignment (e.g. export name=value)."
                 )
             continue
@@ -354,8 +356,14 @@ def plan_group_cleanup(
     enforce_sidecar = require_sidecar or has_any_sidecar
 
     def has_valid_sidecar(archive_key: str) -> bool:
+        archive = by_key.get(archive_key)
         sidecar = by_key.get(f"{archive_key}.sha256")
-        return sidecar is not None and sidecar.size > 0
+        return (
+            archive is not None
+            and sidecar is not None
+            and sidecar.size > 0
+            and sidecar.last_modified >= archive.last_modified
+        )
 
     def is_complete_archive(archive_key: str) -> bool:
         obj = by_key.get(archive_key)
@@ -468,9 +476,11 @@ def plan_group_cleanup(
     if sidecar_key in by_key:
         kept_set.add(sidecar_key)
 
+    # Delete .sha256 sidecars before .zip archives so an interruption mid-cleanup
+    # can never leave an orphaned sidecar behind for a deleted archive.
     delete_objs = sorted(
         (obj for _, obj in parsed_objects if obj.key not in kept_set),
-        key=lambda obj: obj.key,
+        key=lambda obj: (0 if obj.key.endswith(".sha256") else 1, obj.key),
     )
     return GroupCleanupPlan(
         identity=identity,
@@ -532,7 +542,8 @@ def _run_aws(cmd: Sequence[str], bucket: str) -> str:
         if "AccessDenied" in stderr or "Access Denied" in stderr:
             hint = (
                 f"\nHint: ensure the IAM role has s3:ListBucket on arn:aws:s3:::{bucket} "
-                f"and s3:DeleteObject on arn:aws:s3:::{bucket}/*."
+                f"and s3:DeleteObject + s3:GetObject on arn:aws:s3:::{bucket}/* "
+                "(s3:GetObject is required by AWS S3 conditional --if-match deletes)."
             )
         raise RuntimeError(
             f"AWS CLI command failed ({' '.join(cmd)}): {stderr}{hint}"
@@ -584,9 +595,21 @@ def list_s3_objects(bucket: str, prefix: Optional[str] = None) -> List[S3Object]
 
 
 def delete_s3_object(bucket: str, key: str, etag: Optional[str] = None) -> None:
-    cmd = ["aws", "s3api", "delete-object", "--bucket", bucket, "--key", key]
-    if etag:
-        cmd.extend(["--if-match", etag])
+    if not etag or not etag.strip():
+        raise RuntimeError(
+            f"Refusing unconditional S3 delete for {key!r}: missing ETag for --if-match guard."
+        )
+    cmd = [
+        "aws",
+        "s3api",
+        "delete-object",
+        "--bucket",
+        bucket,
+        "--key",
+        key,
+        "--if-match",
+        etag.strip(),
+    ]
     _run_aws(cmd, bucket)
 
 
