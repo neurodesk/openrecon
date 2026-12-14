@@ -27,6 +27,9 @@ RECIPE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 PARAM_ASSIGNMENT_RE = re.compile(
     r"^\s*(?:export\s+)?(version|openrecon_version|fireBundleName)=(.*)$"
 )
+ANY_PARAM_ASSIGNMENT_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9_])(version|openrecon_version|fireBundleName)="
+)
 LITERAL_VALUE_RE = re.compile(
     r"(?:'([A-Za-z0-9._+-]+)'|\"([A-Za-z0-9._+-]+)\"|([A-Za-z0-9._+-]+))(?:\s+#.*)?\s*"
 )
@@ -62,6 +65,7 @@ class S3Object:
     key: str
     size: int
     last_modified: datetime
+    etag: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -87,6 +91,7 @@ class GroupCleanupPlan:
     delete_bytes: int
     reason: str
     skipped: bool = False
+    delete_etags: Tuple[Tuple[str, Optional[str]], ...] = ()
 
 
 def parse_package_key(key: str) -> Optional[ParsedPackageKey]:
@@ -135,8 +140,17 @@ def _read_literal_params(params_path: Path) -> Dict[str, str]:
     if not params_path.is_file():
         return values
     for line in params_path.read_text(encoding="utf-8").splitlines():
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
         match = PARAM_ASSIGNMENT_RE.match(line)
         if not match:
+            any_match = ANY_PARAM_ASSIGNMENT_RE.search(stripped)
+            if any_match is not None:
+                raise ValueError(
+                    f"{params_path}: unsupported assignment form for {any_match.group(1)}; "
+                    "use a standalone literal assignment (e.g. export name=value)."
+                )
             continue
         name, raw = match.groups()
         literal = LITERAL_VALUE_RE.fullmatch(raw)
@@ -464,6 +478,7 @@ def plan_group_cleanup(
         delete_keys=tuple(obj.key for obj in delete_objs),
         delete_bytes=sum(obj.size for obj in delete_objs),
         reason=reason,
+        delete_etags=tuple((obj.key, obj.etag) for obj in delete_objs),
     )
 
 
@@ -546,11 +561,14 @@ def list_s3_objects(bucket: str, prefix: Optional[str] = None) -> List[S3Object]
         raw = _run_aws(cmd, bucket)
         payload = json.loads(raw) if raw.strip() else {}
         for entry in payload.get("Contents") or []:
+            raw_etag = entry.get("ETag")
+            etag = raw_etag.strip().strip('"') if isinstance(raw_etag, str) and raw_etag.strip() else None
             objects.append(
                 S3Object(
                     key=entry["Key"],
                     size=int(entry.get("Size", 0)),
                     last_modified=parse_iso8601(entry["LastModified"]),
+                    etag=etag,
                 )
             )
         if payload.get("IsTruncated"):
@@ -565,11 +583,11 @@ def list_s3_objects(bucket: str, prefix: Optional[str] = None) -> List[S3Object]
     return objects
 
 
-def delete_s3_object(bucket: str, key: str) -> None:
-    _run_aws(
-        ["aws", "s3api", "delete-object", "--bucket", bucket, "--key", key],
-        bucket,
-    )
+def delete_s3_object(bucket: str, key: str, etag: Optional[str] = None) -> None:
+    cmd = ["aws", "s3api", "delete-object", "--bucket", bucket, "--key", key]
+    if etag:
+        cmd.extend(["--if-match", etag])
+    _run_aws(cmd, bucket)
 
 
 def format_bytes(num_bytes: int) -> str:
@@ -632,10 +650,6 @@ def execute_plans(
     total_bytes = 0
     mode = "APPLY" if apply else "DRY-RUN"
 
-    if apply and verify_remote_ref is not None and any(plan.delete_keys for plan in plans):
-        repo_dir, remote, ref = verify_remote_ref
-        verify_git_head_matches_remote(repo_dir, remote, ref)
-
     print(f"=== S3 package cleanup ({mode}) on s3://{bucket} ===")
     for plan in plans:
         total_kept += len(plan.kept_keys)
@@ -645,9 +659,13 @@ def execute_plans(
             f"[{plan.identity.kind}/{plan.identity.vendor}/{plan.identity.name}] "
             f"keep ({plan.reason}): {', '.join(plan.kept_keys)}"
         )
+        etag_by_key = dict(plan.delete_etags)
         for key in plan.delete_keys:
             if apply:
-                delete_s3_object(bucket, key)
+                if verify_remote_ref is not None:
+                    repo_dir, remote, ref = verify_remote_ref
+                    verify_git_head_matches_remote(repo_dir, remote, ref)
+                delete_s3_object(bucket, key, etag=etag_by_key.get(key))
                 print(f"  deleted: {key}")
             else:
                 print(f"  would delete: {key}")

@@ -93,18 +93,18 @@ jobs:
           set -euo pipefail
           aws s3api put-object --if-none-match '*' --generate-cli-skeleton input > /dev/null
           echo "Publication creates each versioned key once; existing keys fail without overwriting."
-          echo "ZIP and SHA256 are separate writes. A sidecar failure can leave a published ZIP; rerunning that version fails."
-          echo "Recover a missing sidecar manually from the original CI digest after verifying the published ZIP."
+          echo "The public ZIP is downloaded and verified against its SHA256 before publishing the .sha256 sidecar."
+          echo "A sidecar upload failure can leave an unverified ZIP; rerunning that version fails and cleanup will not supersede prior verified releases."
           echo "ZIP SHA256 before publication: $DIGEST"
           aws s3api put-object --bucket openrecon --key "$ZIPNAME" --body "$ZIPFILE" --if-none-match '*'
-          aws s3api put-object --bucket openrecon --key "$ZIPNAME.sha256" --body "$ZIPFILE.sha256" --if-none-match '*'
           download=$(mktemp -d)
           trap 'rm -rf "$download"' EXIT
           url="https://openrecon.s3.us-east-2.amazonaws.com/$ZIPNAME"
           curl --fail --silent --show-error "$url" -o "$download/$ZIPNAME"
+          (cd "$download" && sha256sum --check "$ZIPFILE.sha256")
+          aws s3api put-object --bucket openrecon --key "$ZIPNAME.sha256" --body "$ZIPFILE.sha256" --if-none-match '*'
           curl --fail --silent --show-error "$url.sha256" -o "$download/$ZIPNAME.sha256"
           cmp "$ZIPFILE.sha256" "$download/$ZIPNAME.sha256"
-          (cd "$download" && sha256sum --check "$ZIPNAME.sha256")
           {
             echo "Experimental raw/raw RESEARCH bundle: $url"
             echo "SHA256 sidecar: $url.sha256"

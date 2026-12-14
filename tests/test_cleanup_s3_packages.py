@@ -348,22 +348,88 @@ class CleanupS3PackagesTests(unittest.TestCase):
         self.assertIn("stale", str(ctx.exception))
         self.assertFalse(any("delete-object" in cmd for cmd in calls))
 
-    def test_dynamic_fire_bundle_name_is_rejected_instead_of_silently_ignored(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            recipes = Path(tmpdir) / "recipes"
-            write_recipe_fixture(
-                recipes,
-                "dynamicfire",
-                display_name="dynamicfire",
-                package_id="dynamicfire",
-                params_lines=[
-                    "export version=1.0.0",
-                    'export fireBundleName="FIRE_neurodesk_other_V${version}"',
-                ],
-            )
-            with self.assertRaises(ValueError) as ctx:
-                cleanup.load_recipe_catalog(recipes)
-            self.assertIn("fireBundleName", str(ctx.exception))
+    def test_verify_remote_ref_revalidates_before_each_delete_and_sends_if_match_etag(self):
+        plan = cleanup.GroupCleanupPlan(
+            identity=cleanup.PackageIdentity("OpenRecon", "neurodesk", "qsmxt"),
+            kept_keys=("OpenRecon_neurodesk_qsmxt_V13.2.0.zip",),
+            delete_keys=(
+                "OpenRecon_neurodesk_qsmxt_V12.2.0.zip",
+                "OpenRecon_neurodesk_qsmxt_V12.3.1.zip",
+            ),
+            delete_bytes=200,
+            reason="matches authoritative recipe version on main",
+            delete_etags=(
+                ("OpenRecon_neurodesk_qsmxt_V12.2.0.zip", "etag-1220-1"),
+                ("OpenRecon_neurodesk_qsmxt_V12.3.1.zip", "etag-1231-1"),
+            ),
+        )
+        calls = []
+        ls_remote_count = {"n": 0}
+
+        def fake_run(cmd, capture_output=True, text=True, check=False):
+            calls.append(list(cmd))
+            if "rev-parse" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", stderr=""
+                )
+            if "ls-remote" in cmd:
+                ls_remote_count["n"] += 1
+                sha = (
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    if ls_remote_count["n"] == 1
+                    else "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                )
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{sha}\trefs/heads/main\n", stderr="")
+            if "delete-object" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with patch.object(cleanup.subprocess, "run", side_effect=fake_run):
+            with self.assertRaises(RuntimeError):
+                cleanup.execute_plans(
+                    "openrecon",
+                    [plan],
+                    apply=True,
+                    verify_remote_ref=(ROOT, "origin", "refs/heads/main"),
+                )
+
+        deletes = [cmd for cmd in calls if "delete-object" in cmd]
+        self.assertEqual(
+            deletes,
+            [
+                [
+                    "aws",
+                    "s3api",
+                    "delete-object",
+                    "--bucket",
+                    "openrecon",
+                    "--key",
+                    "OpenRecon_neurodesk_qsmxt_V12.2.0.zip",
+                    "--if-match",
+                    "etag-1220-1",
+                ]
+            ],
+        )
+
+    def test_dynamic_and_nonstandard_fire_bundle_name_assignments_are_rejected(self):
+        bad_lines = [
+            'export fireBundleName="FIRE_neurodesk_other_V${version}"',
+            'declare -x fireBundleName="FIRE_neurodesk_other_V1.0.0"',
+            'export toolName=foo fireBundleName=FIRE_neurodesk_other_V1.0.0',
+        ]
+        for bad_line in bad_lines:
+            with self.subTest(line=bad_line), tempfile.TemporaryDirectory() as tmpdir:
+                recipes = Path(tmpdir) / "recipes"
+                write_recipe_fixture(
+                    recipes,
+                    "dynamicfire",
+                    display_name="dynamicfire",
+                    package_id="dynamicfire",
+                    params_lines=["export version=1.0.0", bad_line],
+                )
+                with self.assertRaises(ValueError) as ctx:
+                    cleanup.load_recipe_catalog(recipes)
+                self.assertIn("fireBundleName", str(ctx.exception))
 
     def test_stale_rerun_disagreeing_with_authoritative_main_skips_deletion(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -628,6 +694,7 @@ class CleanupS3PackagesTests(unittest.TestCase):
                         "Key": "OpenRecon_neurodesk_qsmxt_V12.2.0.zip",
                         "Size": 100,
                         "LastModified": "2026-11-22T10:32:01.000Z",
+                        "ETag": '"etag-v1220"',
                     }
                 ],
                 "IsTruncated": True,
@@ -639,6 +706,7 @@ class CleanupS3PackagesTests(unittest.TestCase):
                         "Key": "OpenRecon_neurodesk_qsmxt_V13.2.0.zip",
                         "Size": 120,
                         "LastModified": "2026-12-13T21:43:05.000Z",
+                        "ETag": '"etag-v1320"',
                     }
                 ],
                 "IsTruncated": False,
@@ -691,6 +759,8 @@ class CleanupS3PackagesTests(unittest.TestCase):
                     "openrecon",
                     "--key",
                     "OpenRecon_neurodesk_qsmxt_V12.2.0.zip",
+                    "--if-match",
+                    "etag-v1220",
                 ]
             ],
         )
@@ -751,6 +821,11 @@ class CleanupS3PackagesTests(unittest.TestCase):
         self.assertIn("group: build-apps-${{ matrix.application }}", build_apps)
         self.assertIn('--applications-json "$APPLICATIONS"', build_apps)
         self.assertIn('--applications-json "$APPLICATIONS"', experimental)
+        # Experimental publish verifies downloaded ZIP bytes before uploading .sha256 sidecar.
+        self.assertLess(
+            experimental.index('sha256sum --check "$ZIPFILE.sha256"'),
+            experimental.index('--key "$ZIPNAME.sha256"'),
+        )
         self.assertIn("default: false", sweep)
         self.assertIn("--all", sweep)
 
