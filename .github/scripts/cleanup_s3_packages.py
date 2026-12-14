@@ -3,7 +3,7 @@
 
 Always preserves the latest version of each package (grouped independently by
 product kind, vendor, and package name) and removes only older versions once a
-newer version is confirmed present in the bucket.
+newer authoritative version is confirmed present in the bucket.
 """
 
 from __future__ import annotations
@@ -18,10 +18,12 @@ import subprocess
 import sys
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+VERSION_RE = r"[0-9]+(?:\.[0-9]+)+(?:[.-](?:post[0-9]+|build[0-9]+))?"
 PACKAGE_KEY_RE = re.compile(
-    r"^(?P<kind>OpenRecon|FIRE)_(?P<vendor>[^/_]+)_(?P<name>[^/_]+)_V(?P<version>[^/_]+)\.zip(?P<sidecar>\.sha256)?$"
+    rf"^(?P<kind>OpenRecon|FIRE)_(?P<vendor>[^/_]+)_(?P<name>[^/_]+)_V(?P<version>{VERSION_RE})\.zip(?P<sidecar>\.sha256)?$"
 )
 SAFE_PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*$")
+RECIPE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 PARAM_ASSIGNMENT_RE = re.compile(
     r"^\s*(?:export\s+)?(version|openrecon_version|fireBundleName)=(.*)$"
 )
@@ -63,12 +65,28 @@ class S3Object:
 
 
 @dataclass(frozen=True)
+class RecipeTarget:
+    recipe_name: str
+    identity: PackageIdentity
+    expected_key: str
+    require_sidecar: bool
+
+
+@dataclass(frozen=True)
+class RecipeCatalog:
+    by_identity: Dict[PackageIdentity, RecipeTarget]
+    by_recipe: Dict[str, Tuple[RecipeTarget, ...]]
+    unmanaged_fire_keys: Dict[str, str]
+
+
+@dataclass(frozen=True)
 class GroupCleanupPlan:
     identity: PackageIdentity
     kept_keys: Tuple[str, ...]
     delete_keys: Tuple[str, ...]
     delete_bytes: int
     reason: str
+    skipped: bool = False
 
 
 def parse_package_key(key: str) -> Optional[ParsedPackageKey]:
@@ -128,16 +146,45 @@ def _read_literal_params(params_path: Path) -> Dict[str, str]:
     return values
 
 
-def load_recipe_latest_keys(recipes_dir: Path) -> Dict[PackageIdentity, str]:
+def _load_experimental_recipes(
+    recipes_dir: Path, build_config_path: Optional[Path] = None
+) -> Set[str]:
+    config_path = build_config_path
+    if config_path is None:
+        candidate = recipes_dir.resolve().parent / ".github" / "workflows" / "build-config.json"
+        if candidate.is_file():
+            config_path = candidate
+    if config_path is None or not config_path.is_file():
+        return set()
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise ValueError(f"Invalid build config (expected JSON object): {config_path}")
+    experimental: Set[str] = set()
+    for name, entry in config.items():
+        if name == "default" or not isinstance(entry, dict):
+            continue
+        if entry.get("buildProfile") == "experimental-openrecon-raw":
+            experimental.add(name)
+    return experimental
+
+
+def load_recipe_catalog(
+    recipes_dir: Path, build_config_path: Optional[Path] = None
+) -> RecipeCatalog:
     """Resolve current expected OpenRecon and FIRE .zip keys from recipes/."""
-    expected: Dict[PackageIdentity, str] = {}
     if not recipes_dir.is_dir():
         raise ValueError(f"Recipes directory does not exist: {recipes_dir}")
+
+    experimental_recipes = _load_experimental_recipes(recipes_dir, build_config_path)
+    by_identity: Dict[PackageIdentity, RecipeTarget] = {}
+    by_recipe: Dict[str, Tuple[RecipeTarget, ...]] = {}
+    unmanaged_fire_keys: Dict[str, str] = {}
 
     for recipe_dir in sorted(p for p in recipes_dir.iterdir() if p.is_dir()):
         label_path = recipe_dir / "OpenReconLabel.json"
         if not label_path.is_file() or recipe_dir.is_symlink():
             continue
+        recipe_name = recipe_dir.name
         label = json.loads(label_path.read_text(encoding="utf-8"))
         general = label.get("general", {})
         vendor = general.get("vendor")
@@ -156,27 +203,77 @@ def load_recipe_latest_keys(recipes_dir: Path) -> Dict[PackageIdentity, str]:
         version = params.get("openrecon_version") or params.get("version")
         label_version = general.get("version")
         if not version:
-            if isinstance(label_version, str) and label_version and label_version != "VERSION_WILL_BE_REPLACED_BY_SCRIPT":
+            if (
+                isinstance(label_version, str)
+                and label_version
+                and label_version != "VERSION_WILL_BE_REPLACED_BY_SCRIPT"
+            ):
                 version = label_version
             else:
                 continue
 
+        is_experimental = recipe_name in experimental_recipes
+        recipe_targets: List[RecipeTarget] = []
+
         openrecon_key = f"OpenRecon_{vendor}_{pkg_name}_V{version}.zip"
         parsed_or = parse_package_key(openrecon_key)
         if parsed_or is not None:
-            expected[parsed_or.identity] = openrecon_key
+            target = RecipeTarget(
+                recipe_name=recipe_name,
+                identity=parsed_or.identity,
+                expected_key=openrecon_key,
+                require_sidecar=is_experimental,
+            )
+            if parsed_or.identity in by_identity:
+                existing = by_identity[parsed_or.identity]
+                raise ValueError(
+                    f"Duplicate package identity {parsed_or.identity} declared by "
+                    f"both recipes/{existing.recipe_name} and recipes/{recipe_name}"
+                )
+            by_identity[parsed_or.identity] = target
+            recipe_targets.append(target)
 
-        fire_override = params.get("fireBundleName")
-        fire_key = (
-            f"{fire_override}.zip"
-            if fire_override
-            else f"FIRE_{vendor}_{pkg_name}_V{version}.zip"
-        )
-        parsed_fire = parse_package_key(fire_key)
-        if parsed_fire is not None:
-            expected[parsed_fire.identity] = fire_key
+        if not is_experimental:
+            fire_override = params.get("fireBundleName")
+            fire_key = (
+                f"{fire_override}.zip"
+                if fire_override
+                else f"FIRE_{vendor}_{pkg_name}_V{version}.zip"
+            )
+            parsed_fire = parse_package_key(fire_key)
+            if parsed_fire is not None:
+                target = RecipeTarget(
+                    recipe_name=recipe_name,
+                    identity=parsed_fire.identity,
+                    expected_key=fire_key,
+                    require_sidecar=False,
+                )
+                if parsed_fire.identity in by_identity:
+                    existing = by_identity[parsed_fire.identity]
+                    raise ValueError(
+                        f"Duplicate package identity {parsed_fire.identity} declared by "
+                        f"both recipes/{existing.recipe_name} and recipes/{recipe_name}"
+                    )
+                by_identity[parsed_fire.identity] = target
+                recipe_targets.append(target)
+            elif fire_override:
+                unmanaged_fire_keys[recipe_name] = fire_key
 
-    return expected
+        by_recipe[recipe_name] = tuple(recipe_targets)
+
+    return RecipeCatalog(
+        by_identity=by_identity,
+        by_recipe=by_recipe,
+        unmanaged_fire_keys=unmanaged_fire_keys,
+    )
+
+
+def load_recipe_latest_keys(
+    recipes_dir: Path, build_config_path: Optional[Path] = None
+) -> Dict[PackageIdentity, str]:
+    """Convenience mapping of PackageIdentity -> current expected .zip key."""
+    catalog = load_recipe_catalog(recipes_dir, build_config_path=build_config_path)
+    return {identity: target.expected_key for identity, target in catalog.by_identity.items()}
 
 
 def _version_sort_key(version: str) -> Tuple[Tuple[int, object], ...]:
@@ -196,17 +293,24 @@ def plan_group_cleanup(
     objects: Sequence[S3Object],
     preferred_key: Optional[str] = None,
     require_preferred_present: bool = False,
+    require_sidecar: bool = False,
+    skip_if_preferred_missing: bool = False,
 ) -> Optional[GroupCleanupPlan]:
     """Compute which keys to keep and which superseded keys to delete in one group.
 
     Safety invariants:
     - Never deletes anything unless a valid non-empty kept .zip is confirmed present.
-    - Keeps the kept .zip and its matching .zip.sha256 sidecar (if present).
-    - If ``preferred_key`` is present, prefers it when ``require_preferred_present`` is
-      False (e.g., recipe-declared current version). When ``require_preferred_present``
-      is True (post-publish), requires ``preferred_key`` to exist with size > 0, and
-      still refuses to delete any archive with a strictly newer LastModified timestamp
-      (protecting against out-of-order concurrent builds).
+    - When ``require_sidecar`` is True (or when the group already uses ``.sha256``
+      sidecars), fails closed if any non-empty ``.zip`` in the group lacks a
+      non-empty ``.sha256`` sidecar (so an incomplete experimental upload can
+      never displace the last verified release or be deleted before manual
+      sidecar recovery).
+    - When ``preferred_key`` is provided with ``skip_if_preferred_missing=True``
+      (authoritative ``main`` recipe check), skips deletion cleanly if
+      ``preferred_key`` is not yet uploaded in S3.
+    - When ``require_preferred_present=True``, raises ``RuntimeError`` if
+      ``preferred_key`` is missing or empty (or missing its sidecar when
+      ``require_sidecar=True``).
     """
     parsed_objects: List[Tuple[ParsedPackageKey, S3Object]] = []
     for obj in objects:
@@ -222,42 +326,91 @@ def plan_group_cleanup(
             )
         return None
 
-    archives = [(parsed, obj) for parsed, obj in parsed_objects if not parsed.is_sidecar and obj.size > 0]
     by_key = {obj.key: obj for _, obj in parsed_objects}
+    archives = [
+        (parsed, obj)
+        for parsed, obj in parsed_objects
+        if not parsed.is_sidecar and obj.size > 0
+    ]
+    has_any_sidecar = any(
+        parsed.is_sidecar and obj.size > 0 for parsed, obj in parsed_objects
+    )
+    enforce_sidecar = require_sidecar or has_any_sidecar
 
-    if require_preferred_present:
-        if not preferred_key or preferred_key not in by_key or by_key[preferred_key].size <= 0:
-            raise RuntimeError(
-                f"Expected published archive {preferred_key!r} is missing or empty in S3; "
-                "refusing to delete any older versions."
+    def has_valid_sidecar(archive_key: str) -> bool:
+        sidecar = by_key.get(f"{archive_key}.sha256")
+        return sidecar is not None and sidecar.size > 0
+
+    def is_complete_archive(archive_key: str) -> bool:
+        obj = by_key.get(archive_key)
+        if obj is None or obj.size <= 0:
+            return False
+        if enforce_sidecar and not has_valid_sidecar(archive_key):
+            return False
+        return True
+
+    if require_preferred_present and (not preferred_key or not is_complete_archive(preferred_key)):
+        raise RuntimeError(
+            f"Expected published archive {preferred_key!r} is missing or incomplete in S3; "
+            "refusing to delete any older versions."
+        )
+
+    complete_archives = [
+        (parsed, obj) for parsed, obj in archives if is_complete_archive(obj.key)
+    ]
+    incomplete_archives = [
+        (parsed, obj) for parsed, obj in archives if not is_complete_archive(obj.key)
+    ]
+
+    if not complete_archives:
+        if incomplete_archives:
+            return GroupCleanupPlan(
+                identity=identity,
+                kept_keys=tuple(sorted(by_key)),
+                delete_keys=(),
+                delete_bytes=0,
+                reason=(
+                    "skipped: no complete verified archive present "
+                    f"(incomplete: {', '.join(sorted(obj.key for _, obj in incomplete_archives))})"
+                ),
+                skipped=True,
             )
-
-    if not archives:
         return None
+
+    if preferred_key and not is_complete_archive(preferred_key) and skip_if_preferred_missing:
+        return GroupCleanupPlan(
+            identity=identity,
+            kept_keys=tuple(sorted(by_key)),
+            delete_keys=(),
+            delete_bytes=0,
+            reason=f"skipped: authoritative version {preferred_key} not completely published in S3",
+            skipped=True,
+        )
 
     kept_obj: S3Object
     reason: str
-    if require_preferred_present and preferred_key:
-        newest_archive = max(
-            archives,
-            key=lambda item: (
-                item[1].last_modified,
-                1 if item[1].key == preferred_key else 0,
-                _version_sort_key(item[0].version),
-                item[1].key,
-            ),
-        )[1]
-        kept_obj = newest_archive
-        if kept_obj.key == preferred_key:
-            reason = "newly published archive"
+    if preferred_key and is_complete_archive(preferred_key):
+        if require_preferred_present:
+            newest_archive = max(
+                complete_archives,
+                key=lambda item: (
+                    item[1].last_modified,
+                    1 if item[1].key == preferred_key else 0,
+                    _version_sort_key(item[0].version),
+                    item[1].key,
+                ),
+            )[1]
+            kept_obj = newest_archive
+            if kept_obj.key == preferred_key:
+                reason = "newly published archive"
+            else:
+                reason = f"newer archive in S3 than {preferred_key}"
         else:
-            reason = f"newer archive in S3 than {preferred_key}"
-    elif preferred_key and preferred_key in by_key and by_key[preferred_key].size > 0:
-        kept_obj = by_key[preferred_key]
-        reason = "matches current recipe version"
+            kept_obj = by_key[preferred_key]
+            reason = "matches authoritative recipe version on main"
     else:
         kept_obj = max(
-            archives,
+            complete_archives,
             key=lambda item: (
                 item[1].last_modified,
                 _version_sort_key(item[0].version),
@@ -265,6 +418,26 @@ def plan_group_cleanup(
             ),
         )[1]
         reason = "most recently uploaded archive"
+
+    # Never delete an in-progress or recoverable incomplete archive that is at least
+    # as new as the chosen release (nor displace the last verified release while it exists).
+    blocking_incomplete = sorted(
+        obj.key
+        for _, obj in incomplete_archives
+        if obj.last_modified >= kept_obj.last_modified
+    )
+    if blocking_incomplete:
+        return GroupCleanupPlan(
+            identity=identity,
+            kept_keys=tuple(sorted(by_key)),
+            delete_keys=(),
+            delete_bytes=0,
+            reason=(
+                "skipped: newer incomplete sidecar publication present "
+                f"({', '.join(blocking_incomplete)})"
+            ),
+            skipped=True,
+        )
 
     kept_set: Set[str] = {kept_obj.key}
     sidecar_key = f"{kept_obj.key}.sha256"
@@ -286,6 +459,7 @@ def plan_group_cleanup(
 
 def plan_bucket_cleanup(
     objects: Sequence[S3Object],
+    recipe_catalog: Optional[RecipeCatalog] = None,
     recipe_latest: Optional[Dict[PackageIdentity, str]] = None,
 ) -> Tuple[List[GroupCleanupPlan], List[str]]:
     """Group all bucket objects and produce per-package cleanup plans."""
@@ -300,12 +474,24 @@ def plan_bucket_cleanup(
 
     plans: List[GroupCleanupPlan] = []
     for identity in sorted(groups, key=lambda g: (g.kind, g.vendor, g.name)):
-        preferred = recipe_latest.get(identity) if recipe_latest else None
+        preferred: Optional[str] = None
+        require_sidecar = False
+        skip_if_missing = False
+        if recipe_catalog is not None and identity in recipe_catalog.by_identity:
+            target = recipe_catalog.by_identity[identity]
+            preferred = target.expected_key
+            require_sidecar = target.require_sidecar
+            skip_if_missing = True
+        elif recipe_latest is not None and identity in recipe_latest:
+            preferred = recipe_latest[identity]
+            skip_if_missing = True
         plan = plan_group_cleanup(
             identity,
             groups[identity],
             preferred_key=preferred,
             require_preferred_present=False,
+            require_sidecar=require_sidecar,
+            skip_if_preferred_missing=skip_if_missing,
         )
         if plan is not None:
             plans.append(plan)
@@ -333,7 +519,16 @@ def list_s3_objects(bucket: str, prefix: Optional[str] = None) -> List[S3Object]
     objects: List[S3Object] = []
     token: Optional[str] = None
     while True:
-        cmd = ["aws", "s3api", "list-objects-v2", "--bucket", bucket, "--output", "json"]
+        cmd = [
+            "aws",
+            "s3api",
+            "list-objects-v2",
+            "--no-paginate",
+            "--bucket",
+            bucket,
+            "--output",
+            "json",
+        ]
         if prefix:
             cmd.extend(["--prefix", prefix])
         if token:
@@ -351,7 +546,10 @@ def list_s3_objects(bucket: str, prefix: Optional[str] = None) -> List[S3Object]
         if payload.get("IsTruncated"):
             token = payload.get("NextContinuationToken")
             if not token:
-                break
+                raise RuntimeError(
+                    "S3 list-objects-v2 returned IsTruncated=true without NextContinuationToken; "
+                    "refusing to clean up based on an incomplete listing."
+                )
         else:
             break
     return objects
@@ -430,6 +628,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     mode_group.add_argument(
+        "--applications-json",
+        help=(
+            "JSON array of recipe directory names to clean up using authoritative "
+            "versions from --recipes-dir."
+        ),
+    )
+    mode_group.add_argument(
         "--all",
         action="store_true",
         help="Scan the entire bucket and clean up superseded versions for all packages.",
@@ -439,8 +644,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            "Optional recipes/ directory used in --all mode to prefer the current "
-            "recipe version when present in S3."
+            "Authoritative recipes/ directory (checked out from main). Required for "
+            "--applications-json; recommended for --all and --keep-key."
+        ),
+    )
+    parser.add_argument(
+        "--build-config",
+        type=Path,
+        default=None,
+        help="Optional path to build-config.json (auto-discovered from --recipes-dir if omitted).",
+    )
+    parser.add_argument(
+        "--require-sidecar",
+        action="store_true",
+        help="Require a non-empty .zip.sha256 sidecar alongside kept archives in --keep-key mode.",
+    )
+    parser.add_argument(
+        "--skip-unmanaged-keep-keys",
+        action="store_true",
+        help=(
+            "In --keep-key mode, skip custom non-versioned .zip keys (such as custom "
+            "fireBundleName overrides) instead of exiting with an error."
         ),
     )
     exec_group = parser.add_mutually_exclusive_group()
@@ -462,14 +686,70 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     apply = bool(args.apply)
 
-    if args.keep_keys:
+    catalog: Optional[RecipeCatalog] = None
+    if args.recipes_dir is not None:
+        catalog = load_recipe_catalog(args.recipes_dir, build_config_path=args.build_config)
+
+    if args.applications_json is not None:
+        if catalog is None:
+            raise SystemExit("[ERROR] --applications-json requires --recipes-dir")
+        try:
+            applications = json.loads(args.applications_json)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"[ERROR] Invalid --applications-json: {exc}") from exc
+        if (
+            not isinstance(applications, list)
+            or not all(isinstance(item, str) for item in applications)
+        ):
+            raise SystemExit("[ERROR] --applications-json must be a JSON string array")
+
         plans: List[GroupCleanupPlan] = []
         seen_identities: Set[PackageIdentity] = set()
+        for app in sorted(set(applications)):
+            if not RECIPE_NAME_RE.fullmatch(app):
+                raise SystemExit(f"[ERROR] Invalid recipe name in --applications-json: {app!r}")
+            if app in catalog.unmanaged_fire_keys:
+                print(
+                    f"[INFO] Skipping custom non-versioned FIRE key for {app}: "
+                    f"{catalog.unmanaged_fire_keys[app]}"
+                )
+            targets = catalog.by_recipe.get(app)
+            if not targets:
+                print(f"[INFO] Skipping {app}: no managed recipe targets found on main.")
+                continue
+            for target in targets:
+                if target.identity in seen_identities:
+                    continue
+                seen_identities.add(target.identity)
+                objects = list_s3_objects(args.bucket, prefix=target.identity.prefix)
+                plan = plan_group_cleanup(
+                    target.identity,
+                    objects,
+                    preferred_key=target.expected_key,
+                    require_preferred_present=False,
+                    require_sidecar=target.require_sidecar,
+                    skip_if_preferred_missing=True,
+                )
+                if plan is not None:
+                    plans.append(plan)
+        execute_plans(args.bucket, plans, apply=apply)
+        return 0
+
+    if args.keep_keys:
+        plans = []
+        seen_identities = set()
         for raw_key in args.keep_keys:
+            if not raw_key or "/" in raw_key or not raw_key.endswith(".zip"):
+                raise SystemExit(
+                    f"[ERROR] --keep-key must be a top-level .zip key, got: {raw_key!r}"
+                )
             parsed = parse_package_key(raw_key)
             if parsed is None or parsed.is_sidecar:
+                if args.skip_unmanaged_keep_keys:
+                    print(f"[INFO] Skipping S3 cleanup for custom non-versioned key: {raw_key}")
+                    continue
                 raise SystemExit(
-                    f"[ERROR] --keep-key must be a valid package archive key "
+                    f"[ERROR] --keep-key must be a valid versioned package archive key "
                     f"(<OpenRecon|FIRE>_<vendor>_<name>_V<version>.zip), got: {raw_key!r}"
                 )
             if parsed.identity in seen_identities:
@@ -477,23 +757,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"[ERROR] Duplicate package group passed via --keep-key: {parsed.identity}"
                 )
             seen_identities.add(parsed.identity)
+
+            require_sidecar = bool(args.require_sidecar)
+            if catalog is not None and parsed.identity in catalog.by_identity:
+                target = catalog.by_identity[parsed.identity]
+                require_sidecar = require_sidecar or target.require_sidecar
+                if target.expected_key != raw_key:
+                    print(
+                        f"[INFO] Skipping S3 cleanup for {raw_key}: authoritative main "
+                        f"recipe expects {target.expected_key}"
+                    )
+                    continue
+
             objects = list_s3_objects(args.bucket, prefix=parsed.identity.prefix)
             plan = plan_group_cleanup(
                 parsed.identity,
                 objects,
                 preferred_key=raw_key,
                 require_preferred_present=True,
+                require_sidecar=require_sidecar,
             )
             if plan is not None:
                 plans.append(plan)
         execute_plans(args.bucket, plans, apply=apply)
         return 0
 
-    recipe_latest: Optional[Dict[PackageIdentity, str]] = None
-    if args.recipes_dir is not None:
-        recipe_latest = load_recipe_latest_keys(args.recipes_dir)
     objects = list_s3_objects(args.bucket)
-    plans, ignored = plan_bucket_cleanup(objects, recipe_latest=recipe_latest)
+    plans, ignored = plan_bucket_cleanup(objects, recipe_catalog=catalog)
     execute_plans(args.bucket, plans, apply=apply, ignored=ignored)
     return 0
 
@@ -501,6 +791,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         raise SystemExit(1)

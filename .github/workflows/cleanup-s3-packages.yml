@@ -13,16 +13,18 @@ permissions:
   id-token: write
 
 concurrency:
-  group: cleanup-s3-packages
+  group: s3-openrecon-cleanup
   cancel-in-progress: false
 
 jobs:
   cleanup:
+    if: github.repository == 'neurodesk/openrecon' && (inputs.apply != true || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: main
           persist-credentials: false
       - name: Set up Python
         uses: actions/setup-python@v5

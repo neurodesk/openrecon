@@ -1,8 +1,8 @@
-from datetime import datetime, timezone
 import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -17,6 +17,32 @@ def make_obj(key: str, timestamp: str, size: int = 1024) -> cleanup.S3Object:
         size=size,
         last_modified=cleanup.parse_iso8601(timestamp),
     )
+
+
+def write_recipe_fixture(
+    recipes_dir: Path,
+    dir_name: str,
+    *,
+    vendor: str = "neurodesk",
+    display_name: str,
+    package_id: str,
+    label_version: str = "VERSION_WILL_BE_REPLACED_BY_SCRIPT",
+    params_lines: list[str] | None = None,
+) -> Path:
+    recipe_dir = recipes_dir / dir_name
+    recipe_dir.mkdir(parents=True, exist_ok=True)
+    label = {
+        "general": {
+            "name": {"en": display_name},
+            "id": package_id,
+            "vendor": vendor,
+            "version": label_version,
+        }
+    }
+    (recipe_dir / "OpenReconLabel.json").write_text(json.dumps(label), encoding="utf-8")
+    if params_lines is not None:
+        (recipe_dir / "params.sh").write_text("\n".join(params_lines) + "\n", encoding="utf-8")
+    return recipe_dir
 
 
 class CleanupS3PackagesTests(unittest.TestCase):
@@ -58,6 +84,18 @@ class CleanupS3PackagesTests(unittest.TestCase):
                 "2.10.0-build20261005",
                 False,
             ),
+            (
+                "OpenRecon_neurodesk_afib1_V1.6.0-post1.zip",
+                ("OpenRecon", "neurodesk", "afib1"),
+                "1.6.0-post1",
+                False,
+            ),
+            (
+                "OpenRecon_neurodesk_topofit_V0.2.zip",
+                ("OpenRecon", "neurodesk", "topofit"),
+                "0.2",
+                False,
+            ),
         ]
         for key, expected_identity, expected_version, expected_sidecar in cases:
             with self.subTest(key=key):
@@ -70,17 +108,31 @@ class CleanupS3PackagesTests(unittest.TestCase):
                 self.assertEqual(parsed.version, expected_version)
                 self.assertEqual(parsed.is_sidecar, expected_sidecar)
 
-    def test_parse_package_key_rejects_unrecognized_keys(self):
+    def test_parse_package_key_rejects_unrecognized_and_ambiguous_keys(self):
         for key in (
             "notes.txt",
             "subdir/OpenRecon_neurodesk_qsmxt_V13.2.0.zip",
             "OpenRecon_neurodesk_qsmxt_V13.2.0.tar",
             "OpenRecon_neurodesk_qsmxt_latest.zip",
+            "FIRE_neurodesk_qsmxt_Vbackup.zip",
+            "OpenRecon_neurodesk_qsmxt_Vtest.zip",
+            "FIRE_CustomBundle.zip",
             "Other_neurodesk_qsmxt_V13.2.0.zip",
             "OpenRecon_neurodesk_qsmxt_V13.2.0.zip.sig",
         ):
             with self.subTest(key=key):
                 self.assertIsNone(cleanup.parse_package_key(key))
+
+    def test_ambiguous_backup_key_cannot_displace_real_archive(self):
+        objects = [
+            make_obj("FIRE_neurodesk_qsmxt_V13.2.0.zip", "2026-12-01T00:00:00Z"),
+            make_obj("FIRE_neurodesk_qsmxt_Vbackup.zip", "2026-12-13T00:00:00Z"),
+        ]
+        plans, ignored = cleanup.plan_bucket_cleanup(objects)
+        self.assertEqual(ignored, ["FIRE_neurodesk_qsmxt_Vbackup.zip"])
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0].kept_keys, ("FIRE_neurodesk_qsmxt_V13.2.0.zip",))
+        self.assertEqual(plans[0].delete_keys, ())
 
     def test_single_latest_version_is_never_deleted(self):
         objects = [
@@ -99,6 +151,7 @@ class CleanupS3PackagesTests(unittest.TestCase):
             make_obj("OpenRecon_neurodesk_qsmxt_V12.2.0.zip", "2026-11-22T10:32:01Z", 200),
             make_obj("OpenRecon_neurodesk_qsmxt_V12.3.1.zip", "2026-12-06T10:22:15Z", 210),
             make_obj("OpenRecon_neurodesk_qsmxt_V13.2.0.zip", "2026-12-13T21:43:05Z", 220),
+            make_obj("OpenRecon_neurodesk_qsmxt_V12.2.0.zip.sha256", "2026-11-22T10:32:02Z", 80),
             make_obj("OpenRecon_neurodesk_qsmxt_V12.3.1.zip.sha256", "2026-12-06T10:22:16Z", 80),
             make_obj("OpenRecon_neurodesk_qsmxt_V13.2.0.zip.sha256", "2026-12-13T21:43:06Z", 80),
             make_obj("FIRE_neurodesk_qsmxt_V12.3.1.zip", "2026-12-06T10:22:59Z", 190),
@@ -120,14 +173,85 @@ class CleanupS3PackagesTests(unittest.TestCase):
             by_kind["OpenRecon"].delete_keys,
             (
                 "OpenRecon_neurodesk_qsmxt_V12.2.0.zip",
+                "OpenRecon_neurodesk_qsmxt_V12.2.0.zip.sha256",
                 "OpenRecon_neurodesk_qsmxt_V12.3.1.zip",
                 "OpenRecon_neurodesk_qsmxt_V12.3.1.zip.sha256",
             ),
         )
-        self.assertEqual(by_kind["OpenRecon"].delete_bytes, 490)
+        self.assertEqual(by_kind["OpenRecon"].delete_bytes, 570)
 
         self.assertEqual(by_kind["FIRE"].kept_keys, ("FIRE_neurodesk_qsmxt_V13.2.0.zip",))
         self.assertEqual(by_kind["FIRE"].delete_keys, ("FIRE_neurodesk_qsmxt_V12.3.1.zip",))
+
+    def test_incomplete_experimental_upload_does_not_displace_last_verified_release(self):
+        identity = cleanup.PackageIdentity("OpenRecon", "neurodesk", "kspacefilter")
+        objects = [
+            make_obj("OpenRecon_neurodesk_kspacefilter_V0.1.0.zip", "2026-12-01T00:00:00Z", 500),
+            make_obj(
+                "OpenRecon_neurodesk_kspacefilter_V0.1.0.zip.sha256",
+                "2026-12-01T00:00:01Z",
+                80,
+            ),
+            # Sidecar upload failed for V0.2.0:
+            make_obj("OpenRecon_neurodesk_kspacefilter_V0.2.0.zip", "2026-12-13T00:00:00Z", 520),
+        ]
+        # Manual sweep with authoritative V0.2.0 fails closed and deletes nothing.
+        plan_authoritative = cleanup.plan_group_cleanup(
+            identity,
+            objects,
+            preferred_key="OpenRecon_neurodesk_kspacefilter_V0.2.0.zip",
+            require_sidecar=True,
+            skip_if_preferred_missing=True,
+        )
+        self.assertIsNotNone(plan_authoritative)
+        self.assertTrue(plan_authoritative.skipped)
+        self.assertEqual(plan_authoritative.delete_keys, ())
+
+        # Manual sweep without authoritative key also fails closed because V0.2.0 is newer & incomplete.
+        plan_fallback = cleanup.plan_group_cleanup(
+            identity,
+            objects,
+            preferred_key=None,
+            require_sidecar=True,
+        )
+        self.assertIsNotNone(plan_fallback)
+        self.assertTrue(plan_fallback.skipped)
+        self.assertEqual(plan_fallback.delete_keys, ())
+
+        # Once V0.3.0 is completely published with a non-empty .sha256, older versions
+        # (including the abandoned V0.2.0) can be cleaned up cleanly.
+        completed_v3 = objects + [
+            make_obj("OpenRecon_neurodesk_kspacefilter_V0.3.0.zip", "2026-12-14T00:00:00Z", 530),
+            make_obj(
+                "OpenRecon_neurodesk_kspacefilter_V0.3.0.zip.sha256",
+                "2026-12-14T00:00:01Z",
+                80,
+            ),
+        ]
+        plan_complete = cleanup.plan_group_cleanup(
+            identity,
+            completed_v3,
+            preferred_key="OpenRecon_neurodesk_kspacefilter_V0.3.0.zip",
+            require_sidecar=True,
+            skip_if_preferred_missing=True,
+        )
+        self.assertIsNotNone(plan_complete)
+        self.assertFalse(plan_complete.skipped)
+        self.assertEqual(
+            plan_complete.kept_keys,
+            (
+                "OpenRecon_neurodesk_kspacefilter_V0.3.0.zip",
+                "OpenRecon_neurodesk_kspacefilter_V0.3.0.zip.sha256",
+            ),
+        )
+        self.assertEqual(
+            plan_complete.delete_keys,
+            (
+                "OpenRecon_neurodesk_kspacefilter_V0.1.0.zip",
+                "OpenRecon_neurodesk_kspacefilter_V0.1.0.zip.sha256",
+                "OpenRecon_neurodesk_kspacefilter_V0.2.0.zip",
+            ),
+        )
 
     def test_sibling_package_names_do_not_collide(self):
         objects = [
@@ -157,6 +281,60 @@ class CleanupS3PackagesTests(unittest.TestCase):
         self.assertEqual(plan.kept_keys, ("OpenRecon_neurodesk_vesselboost_V2.0.5.zip",))
         self.assertEqual(plan.delete_keys, ("OpenRecon_neurodesk_vesselboost_V2.0.64.zip",))
 
+    def test_stale_rerun_disagreeing_with_authoritative_main_skips_deletion(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            recipes = root / "recipes"
+            write_recipe_fixture(
+                recipes,
+                "qsmxt",
+                display_name="qsmxt",
+                package_id="qsmxt",
+                params_lines=["export version=13.2.0"],
+            )
+            calls = []
+
+            def fake_run(cmd, capture_output=True, text=True, check=False):
+                calls.append(list(cmd))
+                raise AssertionError("Should skip without listing or deleting when stale key disagrees")
+
+            with patch.object(cleanup.subprocess, "run", side_effect=fake_run):
+                rc = cleanup.main(
+                    [
+                        "--bucket",
+                        "openrecon",
+                        "--recipes-dir",
+                        str(recipes),
+                        "--keep-key",
+                        "OpenRecon_neurodesk_qsmxt_V12.3.1.zip",
+                        "--apply",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls, [])
+
+    def test_authoritative_sweep_skips_when_main_version_not_yet_uploaded(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            recipes = root / "recipes"
+            write_recipe_fixture(
+                recipes,
+                "qsmxt",
+                display_name="qsmxt",
+                package_id="qsmxt",
+                params_lines=["export version=14.0.0"],
+            )
+            catalog = cleanup.load_recipe_catalog(recipes)
+            # Only older versions are in S3 while 14.0.0 is still building.
+            objects = [
+                make_obj("OpenRecon_neurodesk_qsmxt_V12.3.1.zip", "2026-12-06T10:00:00Z"),
+                make_obj("OpenRecon_neurodesk_qsmxt_V13.2.0.zip", "2026-12-13T10:00:00Z"),
+            ]
+            plans, _ = cleanup.plan_bucket_cleanup(objects, recipe_catalog=catalog)
+            self.assertEqual(len(plans), 1)
+            self.assertTrue(plans[0].skipped)
+            self.assertEqual(plans[0].delete_keys, ())
+
     def test_post_publish_refuses_to_delete_when_new_archive_missing_or_empty(self):
         identity = cleanup.PackageIdentity("OpenRecon", "neurodesk", "qsmxt")
         existing = [
@@ -181,56 +359,184 @@ class CleanupS3PackagesTests(unittest.TestCase):
                 require_preferred_present=True,
             )
 
-    def test_post_publish_preserves_newer_archive_on_out_of_order_completion(self):
-        identity = cleanup.PackageIdentity("OpenRecon", "neurodesk", "qsmxt")
-        objects = [
-            make_obj("OpenRecon_neurodesk_qsmxt_V12.2.0.zip", "2026-11-22T10:00:00Z"),
-            make_obj("OpenRecon_neurodesk_qsmxt_V13.2.0.zip", "2026-12-13T10:00:00Z"),
-            make_obj("OpenRecon_neurodesk_qsmxt_V13.3.0.zip", "2026-12-13T10:05:00Z"),
+    def test_load_recipe_catalog_handles_overrides_fallbacks_experimental_and_duplicates(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            recipes = root / "recipes"
+            config_dir = root / ".github" / "workflows"
+            config_dir.mkdir(parents=True)
+            (config_dir / "build-config.json").write_text(
+                json.dumps(
+                    {
+                        "default": {"autoBuild": True},
+                        "rawexp": {
+                            "autoBuild": True,
+                            "buildProfile": "experimental-openrecon-raw",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            write_recipe_fixture(
+                recipes,
+                "frisgo",
+                display_name="frisgo",
+                package_id="frisgo",
+                params_lines=["export version=2.10.0", "export openrecon_version=2.10.3"],
+            )
+            write_recipe_fixture(
+                recipes,
+                "mp2ragedenoise",
+                display_name="MP2RAGE Denoise",
+                package_id="mp2ragedenoise",
+                params_lines=["export version=0.1.0"],
+            )
+            write_recipe_fixture(
+                recipes,
+                "cbsb0stats",
+                vendor="MPGCBS",
+                display_name="cbsb0stats",
+                package_id="cbsb0stats",
+                params_lines=["export version=1.2.0"],
+            )
+            write_recipe_fixture(
+                recipes,
+                "customfire",
+                display_name="customfire",
+                package_id="customfire",
+                params_lines=["export version=1.0.0", "export fireBundleName=FIRE_CustomBundle"],
+            )
+            write_recipe_fixture(
+                recipes,
+                "rawexp",
+                display_name="rawexp experimental",
+                package_id="rawexp",
+                label_version="0.1.0",
+                params_lines=["export version=0.1.0"],
+            )
+
+            catalog = cleanup.load_recipe_catalog(recipes)
+            self.assertEqual(
+                catalog.by_identity[cleanup.PackageIdentity("OpenRecon", "neurodesk", "frisgo")].expected_key,
+                "OpenRecon_neurodesk_frisgo_V2.10.3.zip",
+            )
+            self.assertEqual(
+                catalog.by_identity[cleanup.PackageIdentity("FIRE", "neurodesk", "frisgo")].expected_key,
+                "FIRE_neurodesk_frisgo_V2.10.3.zip",
+            )
+            self.assertEqual(
+                catalog.by_identity[
+                    cleanup.PackageIdentity("OpenRecon", "neurodesk", "mp2ragedenoise")
+                ].expected_key,
+                "OpenRecon_neurodesk_mp2ragedenoise_V0.1.0.zip",
+            )
+            self.assertEqual(
+                catalog.by_identity[
+                    cleanup.PackageIdentity("OpenRecon", "MPGCBS", "cbsb0stats")
+                ].expected_key,
+                "OpenRecon_MPGCBS_cbsb0stats_V1.2.0.zip",
+            )
+            self.assertEqual(catalog.unmanaged_fire_keys, {"customfire": "FIRE_CustomBundle.zip"})
+            raw_target = catalog.by_identity[
+                cleanup.PackageIdentity("OpenRecon", "neurodesk", "rawexp")
+            ]
+            self.assertTrue(raw_target.require_sidecar)
+            self.assertNotIn(
+                cleanup.PackageIdentity("FIRE", "neurodesk", "rawexp"), catalog.by_identity
+            )
+
+            # Duplicate package identity across two recipes must fail loudly.
+            write_recipe_fixture(
+                recipes,
+                "frisgo_dup",
+                display_name="frisgo",
+                package_id="frisgo",
+                params_lines=["export version=3.0.0"],
+            )
+            with self.assertRaises(ValueError):
+                cleanup.load_recipe_catalog(recipes)
+
+    def test_checked_in_recipes_load_without_duplicates_or_hardcoded_versions(self):
+        catalog = cleanup.load_recipe_catalog(ROOT / "recipes")
+        recipe_dirs = [
+            p.name
+            for p in (ROOT / "recipes").iterdir()
+            if p.is_dir() and (p / "OpenReconLabel.json").is_file()
         ]
-        plan = cleanup.plan_group_cleanup(
-            identity,
-            objects,
-            preferred_key="OpenRecon_neurodesk_qsmxt_V13.2.0.zip",
-            require_preferred_present=True,
-        )
-        self.assertIsNotNone(plan)
-        self.assertEqual(plan.kept_keys, ("OpenRecon_neurodesk_qsmxt_V13.3.0.zip",))
-        self.assertEqual(
-            plan.delete_keys,
-            (
-                "OpenRecon_neurodesk_qsmxt_V12.2.0.zip",
-                "OpenRecon_neurodesk_qsmxt_V13.2.0.zip",
-            ),
-        )
+        self.assertGreater(len(recipe_dirs), 0)
+        for name in recipe_dirs:
+            with self.subTest(recipe=name):
+                self.assertIn(name, catalog.by_recipe)
+                self.assertGreaterEqual(len(catalog.by_recipe[name]), 1)
+                for target in catalog.by_recipe[name]:
+                    self.assertIsNotNone(cleanup.parse_package_key(target.expected_key))
 
-    def test_load_recipe_latest_keys_resolves_checked_in_recipes(self):
-        latest = cleanup.load_recipe_latest_keys(ROOT / "recipes")
-        self.assertEqual(
-            latest[cleanup.PackageIdentity("OpenRecon", "neurodesk", "qsmxt")],
-            "OpenRecon_neurodesk_qsmxt_V13.2.0.zip",
-        )
-        self.assertEqual(
-            latest[cleanup.PackageIdentity("FIRE", "neurodesk", "qsmxt")],
-            "FIRE_neurodesk_qsmxt_V13.2.0.zip",
-        )
-        # Uses openrecon_version override from params.sh.
-        self.assertEqual(
-            latest[cleanup.PackageIdentity("OpenRecon", "neurodesk", "frisgo")],
-            "OpenRecon_neurodesk_frisgo_V2.10.3.zip",
-        )
-        # Uses general.id fallback when general.name.en has spaces.
-        self.assertEqual(
-            latest[cleanup.PackageIdentity("OpenRecon", "neurodesk", "mp2ragedenoise")],
-            "OpenRecon_neurodesk_mp2ragedenoise_V0.1.0.zip",
-        )
-        # Uses non-default vendor from OpenReconLabel.json.
-        self.assertEqual(
-            latest[cleanup.PackageIdentity("OpenRecon", "MPGCBS", "cbsb0stats")],
-            "OpenRecon_MPGCBS_cbsb0stats_V1.2.0.zip",
-        )
+    def test_custom_fire_bundle_override_is_safely_skipped(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            recipes = root / "recipes"
+            write_recipe_fixture(
+                recipes,
+                "customfire",
+                display_name="customfire",
+                package_id="customfire",
+                params_lines=["export version=1.1.0", "export fireBundleName=FIRE_CustomBundle"],
+            )
+            calls = []
 
-    def test_cli_pagination_dry_run_and_apply(self):
+            def fake_run(cmd, capture_output=True, text=True, check=False):
+                calls.append(list(cmd))
+                if "list-objects-v2" in cmd:
+                    payload = {
+                        "Contents": [
+                            {
+                                "Key": "OpenRecon_neurodesk_customfire_V1.0.0.zip",
+                                "Size": 100,
+                                "LastModified": "2026-11-01T00:00:00Z",
+                            },
+                            {
+                                "Key": "OpenRecon_neurodesk_customfire_V1.1.0.zip",
+                                "Size": 120,
+                                "LastModified": "2026-12-01T00:00:00Z",
+                            },
+                        ],
+                        "IsTruncated": False,
+                    }
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with patch.object(cleanup.subprocess, "run", side_effect=fake_run):
+                rc = cleanup.main(
+                    [
+                        "--bucket",
+                        "openrecon",
+                        "--recipes-dir",
+                        str(recipes),
+                        "--applications-json",
+                        '["customfire"]',
+                        "--apply",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            deletes = [cmd for cmd in calls if "delete-object" in cmd]
+            self.assertEqual(len(deletes), 1)
+            self.assertIn("OpenRecon_neurodesk_customfire_V1.0.0.zip", deletes[0])
+
+            # --keep-key with --skip-unmanaged-keep-keys also skips FIRE_CustomBundle.zip.
+            with patch.object(cleanup.subprocess, "run", side_effect=fake_run):
+                rc2 = cleanup.main(
+                    [
+                        "--bucket",
+                        "openrecon",
+                        "--keep-key",
+                        "FIRE_CustomBundle.zip",
+                        "--skip-unmanaged-keep-keys",
+                        "--apply",
+                    ]
+                )
+            self.assertEqual(rc2, 0)
+
+    def test_cli_explicit_no_paginate_dry_run_apply_and_incomplete_page_failure(self):
         pages = [
             {
                 "Contents": [
@@ -284,6 +590,7 @@ class CleanupS3PackagesTests(unittest.TestCase):
 
         dry_calls = run_with_mode("--dry-run")
         self.assertEqual(len(dry_calls), 2)
+        self.assertIn("--no-paginate", dry_calls[0])
         self.assertIn("--continuation-token", dry_calls[1])
         self.assertFalse(any("delete-object" in cmd for cmd in dry_calls))
 
@@ -304,6 +611,17 @@ class CleanupS3PackagesTests(unittest.TestCase):
             ],
         )
 
+        # Truncated response without NextContinuationToken must fail closed.
+        broken_page = subprocess.CompletedProcess(
+            ["aws", "s3api", "list-objects-v2"],
+            0,
+            stdout=json.dumps({"Contents": [], "IsTruncated": True}),
+            stderr="",
+        )
+        with patch.object(cleanup.subprocess, "run", return_value=broken_page):
+            with self.assertRaises(RuntimeError):
+                cleanup.list_s3_objects("openrecon")
+
     def test_access_denied_includes_permission_hint(self):
         failed = subprocess.CompletedProcess(
             ["aws", "s3api", "list-objects-v2"],
@@ -317,22 +635,29 @@ class CleanupS3PackagesTests(unittest.TestCase):
         self.assertIn("s3:ListBucket", str(ctx.exception))
         self.assertIn("s3:DeleteObject", str(ctx.exception))
 
-    def test_workflows_wire_s3_cleanup(self):
+    def test_all_cleanup_workflows_share_concurrency_and_use_authoritative_main(self):
         build_apps = (ROOT / ".github/workflows/build-apps.yml").read_text(encoding="utf-8")
-        self.assertIn("group: build-apps-${{ matrix.application }}", build_apps)
-        self.assertIn("python3 .github/scripts/cleanup_s3_packages.py", build_apps)
-        self.assertIn('--keep-key "${IMAGENAME}.zip"', build_apps)
-        self.assertIn('--keep-key "${FIRE_IMAGENAME}.zip"', build_apps)
-
         experimental = (ROOT / ".github/workflows/build-experimental-openrecon.yml").read_text(
             encoding="utf-8"
         )
-        self.assertIn("python3 .github/scripts/cleanup_s3_packages.py", experimental)
-        self.assertIn('--keep-key "$ZIPNAME"', experimental)
-
         sweep = (ROOT / ".github/workflows/cleanup-s3-packages.yml").read_text(encoding="utf-8")
+
+        for name, text in (
+            ("build-apps.yml", build_apps),
+            ("build-experimental-openrecon.yml", experimental),
+            ("cleanup-s3-packages.yml", sweep),
+        ):
+            with self.subTest(workflow=name):
+                self.assertIn("group: s3-openrecon-cleanup", text)
+                self.assertIn("cancel-in-progress: false", text)
+                self.assertIn("ref: main", text)
+                self.assertIn("python3 .github/scripts/cleanup_s3_packages.py", text)
+                self.assertIn("--recipes-dir recipes", text)
+
+        self.assertIn("group: build-apps-${{ matrix.application }}", build_apps)
+        self.assertIn('--applications-json "$APPLICATIONS"', build_apps)
+        self.assertIn('--applications-json "$APPLICATIONS"', experimental)
         self.assertIn("default: false", sweep)
-        self.assertIn("--recipes-dir recipes", sweep)
         self.assertIn("--all", sweep)
 
 
