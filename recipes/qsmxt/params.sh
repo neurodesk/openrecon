@@ -4,7 +4,7 @@ export toolName=qsmxt
 export version=13.2.0
 
 
-export baseDockerImage=ghcr.io/neurodesk/${toolName}_${version}:20261211@sha256:e46df0bf5b388a5713019a387c0bb2b48e14c9ea7955af1fbfca63e5c0c86e4a
+export baseDockerImage=ghcr.io/neurodesk/${toolName}_${version}:20261217@sha256:75c79c2e91f56d4b576211f76361a90f258192e49fcd2d23aaaae9cf89c2fe0a
 # this image is build based on 
 # https://github.com/neurodesk/neurocontainers/blob/main/recipes/qsmxt/build.yaml
 # source .venv/bin/activate
