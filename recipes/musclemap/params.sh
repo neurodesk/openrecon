@@ -3,7 +3,7 @@
 # specify the repostiory and name of the docker image: https://hub.docker.com/orgs/vnmd/repositories
 export toolName=musclemap
 export version=1.4.0
-export openrecon_version=1.4.1
+export openrecon_version=1.4.2
 export baseDockerImage=docker.io/vnmd/${toolName}_${version}:20261222
 # this image is build based on 
 # https://github.com/neurodesk/neurocontainers/blob/main/recipes/musclemap/build.yaml
