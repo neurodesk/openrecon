@@ -3,7 +3,7 @@
 # specify the repostiory and name of the docker image: https://hub.docker.com/orgs/vnmd/repositories
 export toolName=spinalcordtoolbox
 export version=7.3.0
-export openrecon_version=7.3.4
+export openrecon_version=7.3.5
 export baseDockerImage=vnmd/${toolName}_${version}
 # this image is build based on 
 # https://github.com/neurodesk/neurocontainers/blob/main/recipes/spinalcordtoolbox/build.yaml
