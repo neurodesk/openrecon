@@ -17,7 +17,7 @@ jobs:
       app_list: ${{ steps.find_changed_recipes.outputs.app_list }}
       experimental_app_list: ${{ steps.find_changed_recipes.outputs.experimental_app_list }}
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         fetch-depth: 0
     - name: Find all recipe directories with changes
@@ -46,7 +46,9 @@ jobs:
     uses: ./.github/workflows/build-apps.yml
     with:
       applications: ${{ needs.list-apps.outputs.app_list }}
-    secrets: inherit
+    secrets:
+      AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+      NEURODESK_GITHUB_TOKEN_ISSUE_AUTOMATION: ${{ secrets.NEURODESK_GITHUB_TOKEN_ISSUE_AUTOMATION }}
 
   build-experimental:
     needs: list-apps
@@ -57,4 +59,5 @@ jobs:
     uses: ./.github/workflows/build-experimental-openrecon.yml
     with:
       applications: ${{ needs.list-apps.outputs.experimental_app_list }}
-    secrets: inherit
+    secrets:
+      AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
