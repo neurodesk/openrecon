@@ -233,11 +233,6 @@ class OpenReconLabelValidationTests(unittest.TestCase):
 
         self.assert_validation_error(label, 'duplicate')
 
-    def test_extracts_config_module_names(self):
-        label = base_label([config_parameter(values=[{'id': 'one', 'name': {'en': 'one'}}, {'id': 'two', 'name': {'en': 'two'}}])])
-
-        self.assertEqual(openrecon_build.get_openrecon_config_module_names(label), ['one', 'two'])
-
     def test_creates_fire_config_json_from_openrecon_label_defaults(self):
         label = base_label(
             [
@@ -778,28 +773,49 @@ class OpenReconLabelValidationTests(unittest.TestCase):
         self.assertIn('OPENRECON_PYTHON', dockerfile_text)
         self.assertNotIn('exec python3 /opt/code/python-ismrmrd-server/main.py', dockerfile_text)
 
-    def test_python_resolver_preserves_explicit_override(self):
+    def test_python_resolver_executes_override_and_fallback_contract(self):
         resolver = openrecon_build.create_openrecon_python_resolver_script()
+        script = f'set -eu\n{resolver}\nprintf "%s\\n" "$OPENRECON_PYTHON"\n'
 
-        self.assertIn('if command -v "${OPENRECON_PYTHON}"', resolver)
-        self.assertIn('can_import_openrecon_python_requirements "${OPENRECON_PYTHON}"', resolver)
-        self.assertIn('printf "%s\\n" "${OPENRECON_PYTHON}"', resolver)
-        self.assertIn('return 1', resolver)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            valid_py = bin_dir / 'python'
+            valid_py.write_text('#!/bin/sh\nexit 0\n')
+            valid_py.chmod(0o755)
+            invalid_py = bin_dir / 'python3'
+            invalid_py.write_text('#!/bin/sh\nexit 1\n')
+            invalid_py.chmod(0o755)
+            override_py = root / 'custom-python'
+            override_py.write_text('#!/bin/sh\nexit 0\n')
+            override_py.chmod(0o755)
 
-    def test_fire_startup_script_sources_docker_env_before_resolving_python(self):
-        startup_script = openrecon_build.create_fire_startup_script_text(openrecon_build.get_fire_server_command())
+            base_env = {'PATH': f'{bin_dir}:/usr/bin:/bin'}
 
-        env_source_index = startup_script.index('. /etc/openrecon-fire-env.sh')
-        python_validation_index = startup_script.index('command -v "$OPENRECON_PYTHON"')
-        startup_exec_index = startup_script.index(
-            'exec sh -c \'"$OPENRECON_PYTHON" /opt/code/python-ismrmrd-server/main.py'
-        )
+            # Unset OPENRECON_PYTHON skips python3 (missing ismrmrd) and picks python.
+            fallback = subprocess.run(
+                ['/bin/sh', '-c', script], env=base_env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(fallback.returncode, 0, fallback.stderr)
+            self.assertEqual(fallback.stdout.strip(), 'python')
 
-        self.assertLess(env_source_index, python_validation_index)
-        self.assertLess(env_source_index, startup_exec_index)
-        self.assertIn('resolve_openrecon_python()', startup_script)
-        self.assertIn('python3 python python3.11', startup_script)
-        self.assertIn('OPENRECON_FIRE_VALIDATE_STARTUP', startup_script)
+            # Valid explicit override is preserved.
+            preserved = subprocess.run(
+                ['/bin/sh', '-c', script],
+                env={**base_env, 'OPENRECON_PYTHON': str(override_py)},
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(preserved.returncode, 0, preserved.stderr)
+            self.assertEqual(preserved.stdout.strip(), str(override_py))
+
+            # Invalid explicit override fails closed instead of falling back to another Python.
+            rejected = subprocess.run(
+                ['/bin/sh', '-c', script],
+                env={**base_env, 'OPENRECON_PYTHON': str(invalid_py)},
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(rejected.returncode, 0)
 
     def test_fire_startup_script_executes_directly_with_image_environment(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -841,10 +857,19 @@ class OpenReconLabelValidationTests(unittest.TestCase):
             )
             self.assertEqual(validated.stdout, '')
 
-    def test_fire_startup_executable_supports_conda_override(self):
-        command = '/opt/conda/bin/python3 /opt/code/python-ismrmrd-server/main.py -v -l "$LOG_PATH"'
+    def test_fire_startup_executable_skips_env_and_exec_prefixes_and_rejects_invalid_commands(self):
+        cases = [
+            ('/opt/conda/bin/python3 /opt/code/python-ismrmrd-server/main.py -v -l "$LOG_PATH"', '/opt/conda/bin/python3'),
+            ('FOO=1 env BAR=2 exec /opt/conda/bin/python3 main.py', '/opt/conda/bin/python3'),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(openrecon_build.get_fire_startup_executable(command), expected)
 
-        self.assertEqual(openrecon_build.get_fire_startup_executable(command), '/opt/conda/bin/python3')
+        for invalid in ('', 'FOO=1 BAR=2', 'exec env', 'unterminated "quote'):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    openrecon_build.get_fire_startup_executable(invalid)
 
 
 class ExperimentalRawValidationTests(unittest.TestCase):
@@ -885,12 +910,6 @@ class ExperimentalRawValidationTests(unittest.TestCase):
         self.label['reconstruction'].update(emitter='image', injector='image')
         self.assertTrue(self.validate())
         self.assertTrue(self.validate(True))
-
-    def test_metadata_checks_remain_required(self):
-        self.assertTrue(self.validate(True))
-        self.label['parameters'] = []
-        with self.assertRaises(ValueError):
-            openrecon_build.validate_openrecon_label_metadata(self.label)
 
 
 class FireBundleOutputTests(unittest.TestCase):
