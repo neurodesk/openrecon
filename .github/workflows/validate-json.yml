@@ -54,3 +54,6 @@ jobs:
 
       - name: Validate all recipe metadata and versions
         run: python3 .github/scripts/validate_recipes.py
+
+      - name: Test superseded issue auto-close script
+        run: python3 -m unittest discover -s tests -p test_close_superseded_issues.py -v
