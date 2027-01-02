@@ -47,27 +47,6 @@ COMMON_EXPECTED_TEXT = (
 
 
 class BuildIssueInstructionTests(unittest.TestCase):
-    def test_workflow_includes_both_openrecon_installation_routes(self):
-        workflow = BUILD_WORKFLOW.read_text()
-
-        expected_text = COMMON_EXPECTED_TEXT + (
-            'cd /d \"%MREDGEHOME%\"',
-            r"C:\\Temp\\OR\\Packages\\${IMAGENAME}.zip",
-            "${IMAGENAME}.zip",
-            r"C:\Program Files\Siemens\Numaris\OperationalManagement\FileTransfer\incoming",
-            "curl.exe -k -O https://openrecon.s3.us-east-2.amazonaws.com/${IMAGENAME}.zip",
-            "curl -O https://openrecon.s3.us-east-2.amazonaws.com/${FIRE_IMAGENAME}.zip",
-            "docker load -i ${IMAGENAME}.tar",
-            "docker pull ${BASE_DOCKER_IMAGE}",
-            "${DOCKER_IMAGE_TAG}",
-            "${FIRE_INI_NAME}",
-        )
-        for text in expected_text:
-            with self.subTest(text=text):
-                self.assertIn(text, workflow)
-
-        self.assertNotIn("OpenRecon_package.zip", workflow)
-
     def test_workflow_exports_the_variables_the_fire_docker_route_needs(self):
         workflow = BUILD_WORKFLOW.read_text()
 

@@ -105,12 +105,65 @@ class BuildScriptEnvironmentTests(unittest.TestCase):
             self.assertFalse(pip_marker.exists(), result.stdout)
 
     def test_dependency_and_build_commands_share_the_selected_python(self):
-        script = BUILD_SCRIPT.read_text()
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            temporary_path = Path(temporary_directory)
+            recipe_directory = temporary_path / "recipe"
+            recipe_directory.mkdir()
+            (recipe_directory / "OpenReconLabel.json").write_text("{}\n")
+            (recipe_directory / "params.sh").write_text(
+                "export toolName=test\n"
+                "export version=1.0.0\n"
+                "export baseDockerImage=example/test_1.0.0\n"
+            )
 
-        self.assertNotIn("pip3 install", script)
-        self.assertIn('"$PYTHON_BIN" -m pip install jsonschema', script)
-        self.assertIn('"$PYTHON_BIN" -m pip install packaging', script)
-        self.assertIn('"$PYTHON_BIN" -u "$BUILD_SCRIPT_DIR/build.py"', script)
+            fake_bin = temporary_path / "bin"
+            fake_bin.mkdir()
+            python_log = temporary_path / "python-invocations.log"
+            pip3_marker = temporary_path / "pip3-was-invoked"
+
+            fake_python = fake_bin / "python3"
+            fake_python.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" >> {shlex.quote(str(python_log))}\n"
+                "if [ \"$1\" = \"-m\" ] && [ \"$2\" = \"pip\" ] && [ \"$3\" = \"show\" ]; then\n"
+                "    exit 1\n"
+                "fi\n"
+                "exit 0\n"
+            )
+            fake_python.chmod(0o755)
+
+            fake_pip3 = fake_bin / "pip3"
+            fake_pip3.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(pip3_marker))}\nexit 99\n")
+            fake_pip3.chmod(0o755)
+
+            for command_name in ("7z", "docker"):
+                cmd = fake_bin / command_name
+                cmd.write_text("#!/bin/sh\nexit 0\n")
+                cmd.chmod(0o755)
+
+            environment = os.environ.copy()
+            environment["PATH"] = f"{fake_bin}:/usr/bin:/bin"
+            environment["CI"] = "1"
+
+            result = subprocess.run(
+                ["/bin/bash", str(BUILD_SCRIPT), "--ignore-mdpdf", "--remote-only"],
+                cwd=recipe_directory,
+                env=environment,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertFalse(pip3_marker.exists(), result.stdout)
+            invocations = python_log.read_text().splitlines()
+            self.assertIn("-m pip install jsonschema", invocations)
+            self.assertIn("-m pip install packaging", invocations)
+            self.assertTrue(
+                any(line.startswith("-u ") and line.endswith("/build.py") for line in invocations),
+                invocations,
+            )
 
     def test_existing_nvm_mdpdf_skips_node_discovery(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

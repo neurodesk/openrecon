@@ -1,4 +1,6 @@
+from contextlib import redirect_stdout
 import copy
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -74,6 +76,35 @@ class BuildPolicyTests(unittest.TestCase):
                     policy.main()
         with patch.object(sys, 'argv', ['build_policy.py', 'select', '["kspacefilter"]']):
             policy.main()
+
+    def test_route_cli_filters_changed_paths_and_emits_github_outputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            for name in ('ordinary', 'kspacefilter', 'disabled'):
+                (root / 'recipes' / name).mkdir(parents=True)
+            config = root / 'config.json'
+            config.write_text(json.dumps(self.config))
+            changed = json.dumps([
+                'recipes/ordinary/params.sh',
+                'recipes/ordinary/OpenReconLabel.json',
+                'recipes/kspacefilter/OpenReconLabel.json',
+                'recipes/disabled/params.sh',
+                'recipes/build.py',
+                'README.md',
+            ])
+            buf = io.StringIO()
+            with (
+                patch.object(policy, 'ROOT', root),
+                patch.object(policy, 'CONFIG', config),
+                patch.object(sys, 'argv', ['build_policy.py', 'route', changed]),
+                redirect_stdout(buf),
+            ):
+                policy.main()
+
+            self.assertEqual(
+                buf.getvalue().splitlines(),
+                ['app_list=["ordinary"]', 'experimental_app_list=["kspacefilter"]'],
+            )
 
 
 class BuildCleanupTests(unittest.TestCase):
