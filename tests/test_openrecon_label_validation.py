@@ -654,6 +654,38 @@ class OpenReconLabelValidationTests(unittest.TestCase):
         self.assertIn('create_chroot_device urandom 1 9', docker_build_script)
         self.assertLess(docker_build_script.index(fire_device_path), docker_build_script.index(fire_validation))
 
+    def test_dind_daemon_binds_only_unix_socket(self):
+        with (
+            mock.patch.object(openrecon_build, 'ensure_dind_image_available'),
+            mock.patch.object(openrecon_build, 'run_dind_build_process') as run_dind_mock,
+            mock.patch.object(openrecon_build.subprocess, 'check_output'),
+            mock.patch.object(openrecon_build.subprocess, 'run'),
+        ):
+            openrecon_build.build_artifacts_in_dind(
+                docker_image_name='openrecon_test:v1.0.0',
+                dockerfile_path='OpenRecon.dockerfile',
+                openrecon_tar_name='OpenRecon_test.tar',
+                fire_img_name='FIRE_test.img',
+                fire_rootfs_tar_name='FIRE_test.rootfs.tar',
+                create_openrecon_package=True,
+                create_fire_package=False,
+                use_local_image=False,
+                base_docker_image='base:test',
+                force_local_only=False,
+                keep_cache=False,
+                fire_free_space_mb=50,
+                fire_server_command=openrecon_build.get_fire_server_command(),
+                startup_script_path='/usr/local/bin/start-fire-openrecon.sh',
+                validate_default_runtime=False,
+                config_module_names=['test'],
+            )
+
+        dind_run_args = run_dind_mock.call_args.args[0]
+        docker_build_script = dind_run_args[-1]
+        self.assertIn('docker:24.0-dind', dind_run_args)
+        self.assertIn('dockerd --host=unix:///var/run/docker.sock &', docker_build_script)
+        self.assertNotIn('tcp://0.0.0.0:2375', docker_build_script)
+
     def test_retries_transient_dind_wrapper_start_failure(self):
         class FakeStdout:
             def __init__(self, lines):
@@ -934,6 +966,99 @@ class FireBundleOutputTests(unittest.TestCase):
             self.assertEqual((output / 'INSTALL_FIRE.txt').read_text(), 'install')
             self.assertFalse((output / 'stale.txt').exists())
             self.assertEqual(list(stage.iterdir()), [])
+
+    def test_build_fire_bundle_stage_moves_fire_image_without_copying(self):
+        label = base_label([config_parameter()])
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            stage_dir = tmp / 'stage'
+            recipe_dir = tmp / 'recipe'
+            stage_dir.mkdir()
+            recipe_dir.mkdir()
+            fire_img = tmp / 'FIRE_neurodesk_test_V1.0.0.img'
+            docs = tmp / 'OpenRecon_neurodesk_test_V1.0.0.pdf'
+            fire_img.write_bytes(b'fire-image-data')
+            docs.write_bytes(b'pdf-data')
+            image_inode = fire_img.stat().st_ino
+
+            openrecon_build.build_fire_bundle_stage(
+                stage_dir=stage_dir,
+                fire_img_path=fire_img,
+                fire_ini_name=openrecon_build.get_fire_ini_filename('test'),
+                fire_ini_text='[chroot]\n',
+                install_text='install\n',
+                docs_source_path=docs,
+                json_data=label,
+                package_name='test',
+                recipe_dir=recipe_dir,
+            )
+
+            staged_img = stage_dir / 'Ice' / 'fire' / 'chroot' / fire_img.name
+            self.assertTrue(staged_img.is_file())
+            self.assertEqual(staged_img.read_bytes(), b'fire-image-data')
+            self.assertEqual(staged_img.stat().st_ino, image_inode)
+            self.assertFalse(fire_img.exists())
+
+
+class PackageWith7zTests(unittest.TestCase):
+    def _write_fake_7z(self, script_path, python_body):
+        script_path.write_text(
+            '#!/bin/sh\n'
+            f'exec {shlex.quote(sys.executable)} -c {shlex.quote(python_body)} "$@"\n'
+        )
+        script_path.chmod(0o755)
+
+    def test_package_with_7z_does_not_deadlock_on_large_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            input_file = tmp / 'input.bin'
+            input_file.write_bytes(b'x' * 1024)
+            output_zip = tmp / 'bundle.zip'
+            fake_7z = tmp / 'fake_7z.sh'
+            self._write_fake_7z(
+                fake_7z,
+                'import pathlib, sys; '
+                r'sys.stdout.write("A" * (160 * 1024) + "\n"); sys.stdout.flush(); '
+                r'sys.stderr.write("B" * (64 * 1024) + "\n"); sys.stderr.flush(); '
+                r'pathlib.Path(sys.argv[4]).write_bytes(b"PK\x05\x06" + b"\x00" * 18)',
+            )
+
+            openrecon_build.package_with_7z(
+                str(fake_7z),
+                str(output_zip),
+                [input_file.name],
+                cwd=str(tmp),
+            )
+
+            self.assertTrue(output_zip.is_file())
+            self.assertTrue(output_zip.read_bytes().startswith(b'PK\x05\x06'))
+
+    def test_package_with_7z_captures_large_output_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            input_file = tmp / 'input.bin'
+            input_file.write_bytes(b'x' * 1024)
+            output_zip = tmp / 'bundle.zip'
+            fake_7z = tmp / 'fake_7z.sh'
+            self._write_fake_7z(
+                fake_7z,
+                'import sys; '
+                r'sys.stdout.write("A" * (160 * 1024) + "\n"); sys.stdout.flush(); '
+                r'sys.stderr.write("B" * (64 * 1024) + "\nFINAL_ERROR_MARKER\n"); sys.stderr.flush(); '
+                'sys.exit(2)',
+            )
+
+            with self.assertRaises(subprocess.CalledProcessError) as context:
+                openrecon_build.package_with_7z(
+                    str(fake_7z),
+                    str(output_zip),
+                    [input_file.name],
+                    cwd=str(tmp),
+                )
+
+            self.assertEqual(context.exception.returncode, 2)
+            self.assertGreater(len(context.exception.output), 128 * 1024)
+            self.assertIn('FINAL_ERROR_MARKER', context.exception.output)
 
 
 if __name__ == '__main__':
