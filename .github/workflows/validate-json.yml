@@ -20,12 +20,18 @@ on:
       - '.github/workflows/cleanup-s3-packages.yml'
       - '.github/workflows/validate-json.yml'
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   validate-json:
     runs-on: ubuntu-latest
     name: Validate OpenReconLabel.json files
-    permissions:
-      contents: read
+    timeout-minutes: 15
     
     steps:
       - name: Checkout code
@@ -43,13 +49,9 @@ jobs:
         run: |
           pip install jsonschema packaging
           
-      - name: Test scanner metadata and image selection
+      - name: Run unit tests and shell syntax checks
         run: |
-          python3 -m unittest discover -s tests -p test_openrecon_label_validation.py
-          python3 -m unittest discover -s tests -p test_scanner_versions.py
-          python3 -m unittest discover -s tests -p test_base_image_selection.py
-          python3 -m unittest discover -s tests -p test_build_policy.py
-          python3 -m unittest discover -s tests -p test_cleanup_s3_packages.py
+          python3 -m unittest discover -s tests -v
           bash -n recipes/build.sh
 
       - name: Validate all recipe metadata and versions

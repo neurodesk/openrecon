@@ -19,10 +19,13 @@ on:
         default: '["musclemap"]'
         type: string
 
+permissions: {}
+
 jobs:
   build:
     # Ephemeral ARC pods of the neurocontainers pool, with a DinD sidecar.
     runs-on: neurodesk-syd-arcrunner-neurocontainers
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -43,8 +46,13 @@ jobs:
         run: bash .github/scripts/install-build-tools.sh
       - name: Set environment variables
         id: ENVVARS
+        env:
+          APPLICATION: ${{ matrix.application }}
         run: |
-          APPLICATION=${{ matrix.application }}
+          if [[ ! "$APPLICATION" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
+            printf 'Invalid application name: %s\n' "$APPLICATION" >&2
+            exit 1
+          fi
           BUILDDATE=$(date +%Y%m%d)
           echo "APPLICATION=$APPLICATION" >> "$GITHUB_ENV"
           echo "BUILDDATE=$BUILDDATE" >> "$GITHUB_ENV"
@@ -152,10 +160,12 @@ jobs:
       - name: Generate issue for new container to test and release
         env:
           GH_TOKEN: ${{ secrets.NEURODESK_GITHUB_TOKEN_ISSUE_AUTOMATION }}
+          GITHUB_ACTOR_NAME: ${{ github.actor }}
+          TARGET_REPO: ${{ github.repository }}
         run: |
           # shellcheck disable=SC2016
           {
-            printf '%s\n' "Two separate bundles were successfully built by @${{ github.actor }} from the same container: an **OpenRecon** package for the scanner package store, and a **FIRE** package for the WIP 070 FIRE framework. They are installed and configured independently, so follow only the section for the one you are testing."
+            printf '%s\n' "Two separate bundles were successfully built by @${GITHUB_ACTOR_NAME} from the same container: an **OpenRecon** package for the scanner package store, and a **FIRE** package for the WIP 070 FIRE framework. They are installed and configured independently, so follow only the section for the one you are testing."
             printf '\n'
             printf '%s\n' '## OpenRecon'
             printf '\n'
@@ -331,7 +341,7 @@ jobs:
             printf '%s\n' 'Please close this issue when completed :)'
           } > issue-body.md
           gh issue create \
-            --repo "${{ github.repository }}" \
+            --repo "$TARGET_REPO" \
             --title "New container ${IMAGENAME} / ${FIRE_IMAGENAME}" \
             --label enhancement \
             --body-file issue-body.md > new-issue-url.txt

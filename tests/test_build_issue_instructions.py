@@ -155,7 +155,7 @@ class BuildIssueInstructionTests(unittest.TestCase):
             match = re.fullmatch(r'printf \'%s\\n\' "(.*)"', line)
             self.assertIsNotNone(match, f"unexpected printf line: {line}")
             text = match.group(1)
-            text = text.replace("${{ github.actor }}", self.VALUES["GITHUB_ACTOR"])
+            text = text.replace("${GITHUB_ACTOR_NAME}", self.VALUES["GITHUB_ACTOR"])
             for name, value in self.VALUES.items():
                 text = text.replace("${%s}" % name, value)
             # Undo the escaping needed inside a double-quoted shell string.
