@@ -737,53 +737,64 @@ def package_with_7z(zip_exe, zip_output_path, inputs, cwd=None):
     last_reported_percent = -1
     last_report_time = time.monotonic()
 
-    process = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
+    with tempfile.TemporaryFile(mode='w+t', encoding='utf-8', errors='replace') as output_file:
+        process = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdout=output_file,
+            stderr=subprocess.STDOUT,
+        )
 
-    try:
-        while process.poll() is None:
-            if os.path.exists(zip_output_path):
-                current_size = os.path.getsize(zip_output_path)
-                if current_size > last_reported_size:
-                    now = time.monotonic()
-                    approx_percent = None
-                    should_report = last_reported_size < 0
+        try:
+            while process.poll() is None:
+                if os.path.exists(zip_output_path):
+                    current_size = os.path.getsize(zip_output_path)
+                    if current_size > last_reported_size:
+                        now = time.monotonic()
+                        approx_percent = None
+                        should_report = last_reported_size < 0
 
-                    if input_size_bytes > 0:
-                        approx_percent = min(99, int((current_size / input_size_bytes) * 100))
-                        if approx_percent >= last_reported_percent + progress_report_percent_step:
+                        if input_size_bytes > 0:
+                            approx_percent = min(99, int((current_size / input_size_bytes) * 100))
+                            if approx_percent >= last_reported_percent + progress_report_percent_step:
+                                should_report = True
+
+                        if current_size >= last_reported_size + progress_report_size_step_bytes:
                             should_report = True
 
-                    if current_size >= last_reported_size + progress_report_size_step_bytes:
-                        should_report = True
+                        if now - last_report_time >= progress_report_interval_seconds:
+                            should_report = True
 
-                    if now - last_report_time >= progress_report_interval_seconds:
-                        should_report = True
+                        if should_report:
+                            if approx_percent is not None:
+                                print(
+                                    f'   compressing... {current_size / (1024 ** 3):.2f} GiB written '
+                                    f'(approx {approx_percent}% of input size)'
+                                )
+                                last_reported_percent = approx_percent
+                            else:
+                                print(f'   compressing... {current_size / (1024 ** 3):.2f} GiB written')
+                            last_reported_size = current_size
+                            last_report_time = now
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+        except BaseException:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            raise
 
-                    if should_report:
-                        if approx_percent is not None:
-                            print(
-                                f'   compressing... {current_size / (1024 ** 3):.2f} GiB written '
-                                f'(approx {approx_percent}% of input size)'
-                            )
-                            last_reported_percent = approx_percent
-                        else:
-                            print(f'   compressing... {current_size / (1024 ** 3):.2f} GiB written')
-                        last_reported_size = current_size
-                        last_report_time = now
-            time.sleep(5)
-
-        output, _ = process.communicate()
+        output_file.flush()
+        output_file.seek(0)
+        output = output_file.read()
         if process.returncode != 0:
             raise subprocess.CalledProcessError(process.returncode, cmd, output=output)
-    finally:
-        if process.stdout:
-            process.stdout.close()
 
 
 def get_path_size_bytes(path):
@@ -1103,7 +1114,8 @@ def build_fire_bundle_stage(stage_dir, fire_img_path, fire_ini_name, fire_ini_te
 
     (fire_dir / fire_ini_name).write_text(fire_ini_text)
     (stage_dir / 'INSTALL_FIRE.txt').write_text(install_text)
-    shutil.copy2(fire_img_path, chroot_dir / fire_img_path.name)
+    fire_img_path = Path(fire_img_path)
+    shutil.move(str(fire_img_path), str(chroot_dir / fire_img_path.name))
     shutil.copy2(docs_source_path, stage_dir / Path(docs_source_path).name)
     readme_source_path = recipe_dir / 'README.md'
     if readme_source_path.is_file():
@@ -1267,7 +1279,7 @@ def build_artifacts_in_dind(
         trap cleanup EXIT
 
         echo "🚀 Starting Docker daemon..."
-        dockerd --host=unix:///var/run/docker.sock --host=tcp://0.0.0.0:2375 &
+        dockerd --host=unix:///var/run/docker.sock &
 
         timeout=60
         while ! DOCKER_HOST=unix:///var/run/docker.sock docker version >/dev/null 2>&1; do
@@ -1602,8 +1614,6 @@ if __name__ == '__main__':
                     package_name=name,
                     recipe_dir=Path.cwd(),
                 )
-                # The stage holds its own copy of the FIRE image.
-                remove_if_exists(fireImgName)
                 print(f'📁 Writing FIRE bundle folder to {fire_bundle_output_path}...')
                 move_directory_contents(stage_dir, fire_bundle_output_path)
                 remove_platform_metadata_files(fire_bundle_output_path)
